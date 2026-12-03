@@ -1,0 +1,17 @@
+#!/bin/ksh
+#
+# imapidle logs in, then forks. rc waits for that parent to exit.
+# setproctitle makes the supervisor argv "imapidle: parent".
+# pgrep -xf matches that title and not the hub or a worker.
+# Set imapidle_user in rc.conf.local to the account that owns the
+# configuration and the mbsync mailboxes. imapidle_flags is passed
+# through, and imapidle_timeout raises the 90 second startup limit.
+
+daemon="${TRUEPREFIX}/bin/imapidle"
+daemon_timeout=90
+
+. /etc/rc.d/rc.subr
+
+pexp="imapidle: parent"
+
+rc_cmd $1
