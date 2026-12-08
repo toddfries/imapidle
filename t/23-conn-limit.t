@@ -597,7 +597,7 @@ like($shed_log, qr/connection limit 4, server 5/,
 
 my $built = system('make', '-C', 'ext/imsg');
 is($built, 0, 'the imsg wrapper builds') or BAIL_OUT('imsg build failed');
-unshift @INC, 'lib', 'blib';
+unshift @INC, 'lib', 'blib/arch', 'blib';
 require IMAPIDLE::Split;
 
 {

@@ -21,7 +21,7 @@ use FindBin qw($Bin);
 use JSON::PP ();
 use Socket qw(AF_INET6 inet_pton);
 
-use lib 'lib', 'blib';
+use lib 'lib', 'blib/arch', 'blib';
 
 my $asr = system('make', '-C', "$Bin/../ext/asr");
 is($asr, 0, 'the asr wrapper builds') or BAIL_OUT('asr build failed');

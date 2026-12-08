@@ -4,10 +4,12 @@ CFLAGS += -O2 -fPIC -Wall
 PERLINC!= perl -MConfig -e 'print "-I$$Config{archlib}/CORE $$Config{ccflags}"'
 TYPEMAP!= perl -MConfig -e 'print "$$Config{privlib}/ExtUtils/typemap"'
 
+XS = ../../lib/IMAPIDLE/Imsg.xs
+
 all: ../../blib/auto/IMAPIDLE/Imsg/Imsg.so
 
-Imsg.c: Imsg.xs
-	xsubpp -typemap ${TYPEMAP} Imsg.xs > Imsg.c.tmp && mv Imsg.c.tmp Imsg.c
+Imsg.c: ${XS}
+	xsubpp -typemap ${TYPEMAP} ${XS} > Imsg.c.tmp && mv Imsg.c.tmp Imsg.c
 
 Imsg.o: Imsg.c
 	${CC} ${CFLAGS} ${PERLINC} -c Imsg.c

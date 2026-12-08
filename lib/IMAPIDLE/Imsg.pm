@@ -17,6 +17,8 @@ package IMAPIDLE::Imsg;
 use strict;
 use warnings;
 
+our $VERSION = '0.4';
+
 use POSIX ();
 use IMAPIDLE ();
 use XSLoader;

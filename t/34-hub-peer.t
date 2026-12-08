@@ -24,7 +24,7 @@ use Test::More;
 my $built = system('make', '-C', 'ext/imsg');
 is($built, 0, 'the imsg wrapper builds') or BAIL_OUT('imsg build failed');
 
-use lib 'lib', 'blib';
+use lib 'lib', 'blib/arch', 'blib';
 require './imapidle';
 require IMAPIDLE::Split;
 

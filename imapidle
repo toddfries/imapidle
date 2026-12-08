@@ -10292,7 +10292,8 @@ sub startup_fail {
 sub _serve_dry {
     my $root = dirname($SELF_PATH);
     require lib;
-    lib->import("$root/lib", "$root/blib");
+    # Makefile.PL writes blib/arch. The ext makefiles write blib/auto.
+    lib->import("$root/lib", "$root/blib/arch", "$root/blib");
     my $loaded = eval { require IMAPIDLE::Split; 1 };
     startup_fail("dry run: $@") if !$loaded;
     openlog('imapidle-n', 'cons,pid', 'mail');
@@ -10315,7 +10316,8 @@ sub _serve_dry {
 sub _serve_imsg {
     my $root = dirname($SELF_PATH);
     require lib;
-    lib->import("$root/lib", "$root/blib");
+    # Makefile.PL writes blib/arch. The ext makefiles write blib/auto.
+    lib->import("$root/lib", "$root/blib/arch", "$root/blib");
     my $loaded = eval { require IMAPIDLE::Split; 1 };
     startup_fail("imsg: $@") if !$loaded;
     openlog('imapidle', 'cons,pid', 'mail');
