@@ -70,6 +70,7 @@ my %hook_by_cmd;
 my %hook_again;
 my %PULSE_LAST;
 my $PULSE_LAST_FILE;
+my $NAMED_LAST_FILE;
 my $TRACK_FILE;
 my %servers;
 my @PULSE_SECTIONS;
@@ -78,6 +79,11 @@ my %track;
 my %folder_lists;
 my %list_next;
 my %colon_noted;
+# Local names captured when a pause ends, consumed by the next
+# successful LIST for that channel. A later list walks again.
+my %resume_local;
+my $LOCAL_LIST = 0;
+my $LIST_RC;
 my %CONN_TIME;
 my %MBSYNC_REAL;
 # server, port, and user. Dovecot's cap is per user and source address.
@@ -89,6 +95,9 @@ my %CONN_LIMIT_PROBING;
 my $CONN_LIMIT_FILE;
 my $LOGIN_FOR_TEST;
 my $pause_announced = 0;
+# Wall time when this pause began. Schedule stamps use it so the
+# resume shift can put the same offset after the pause.
+my $pause_since;
 my $shutdown_reason = '';
 my $shutdown_waiting = 0;
 my $RELEASING = 0;
@@ -1527,6 +1536,7 @@ sub channel_claimed {
 }
 
 # $ok is false when LIST failed. $hot is a hash of folderN names.
+# A failed list leaves a resume snapshot in place for the retry.
 sub apply_folder_list {
     my ($channel, $names, $hot, $ok, $now) = @_;
     return unless defined $channel && $channel ne '';
@@ -1539,11 +1549,20 @@ sub apply_folder_list {
     }
     $names //= [];
     my %new = map { $_ => 1 } @$names;
+    my $from_resume = exists $resume_local{$channel};
+    my $local = $from_resume ? delete $resume_local{$channel} : undef;
+    if (!defined $local && $LOCAL_LIST) {
+        $local = _local_names_for_channel($channel);
+    }
+    my %folded;
+    my @retain = ref $local eq 'HASH'
+        ? _fold_side_list($channel, \%new, $local, $from_resume, \%folded)
+        : ();
     if (!$st->{had_file}) {
         log_info(_log_name($channel) . ': ' . scalar(@$names) . ' folders, list saved');
     } else {
         for my $name (sort keys %{ $st->{names} }) {
-            next if $new{$name};
+            next if $new{$name} || $folded{$name};
             log_info(_log_name($channel) . ": folder $name removed");
             delete $track{_track_key($channel, $name)};
         }
@@ -1558,6 +1577,10 @@ sub apply_folder_list {
     _save_folder_file($channel);
 
     my %keep;
+    for my $name (@retain) {
+        my $id = _track_key($channel, $name);
+        $keep{$id} = 1 if $track{$id};
+    }
     for my $name (@$names) {
         my $id = _track_key($channel, $name);
         if (index($name, ':') >= 0) {
@@ -2426,7 +2449,7 @@ sub _apply_pulse_last { }
 sub _pulse_note_exit {
     my ($channel, $now) = @_;
     return unless defined $channel && $channel ne '';
-    $now //= time();
+    $now = _sched_now($now);
     $PULSE_LAST{$channel} = $now;
     _pulse_last_save();
 }
@@ -4094,6 +4117,223 @@ sub _request_list_refresh {
     }
 }
 
+# Names this channel already tracks: the saved list, plus any row
+# that still has a clock. Hot folders live only in the saved list.
+sub _tracked_box_names {
+    my ($channel) = @_;
+    return () if !defined $channel || $channel eq '';
+    my %names;
+    my $st = $folder_lists{$channel};
+    if ($st && $st->{names}) {
+        $names{$_} = 1 for keys %{ $st->{names} };
+    }
+    for my $id (keys %track) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch eq $channel;
+        $names{$box} = 1 if defined $box && $box ne '';
+    }
+    return sort keys %names;
+}
+
+# Both sides have to be missing before a tracked name is dropped.
+# One-sided gaps are logged when this LIST is the resume compare.
+# $folded marks a name already reported so the saved-list pass
+# does not also call it removed. Names only the server dropped
+# stay in the remote set so the saved file keeps them.
+sub _fold_side_list {
+    my ($channel, $new, $local, $from_resume, $folded) = @_;
+    return () unless ref $local eq 'HASH' && ref $new eq 'HASH';
+    my @boxes;
+    for my $id (keys %track) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch eq $channel;
+        next unless defined $box && $box ne '';
+        push @boxes, $box;
+    }
+    my @retain;
+    for my $name (sort @boxes) {
+        my $on_remote = $new->{$name} ? 1 : 0;
+        my $on_local  = $local->{$name} ? 1 : 0;
+        next if $on_remote && $on_local;
+        my $who = _log_name($channel);
+        if (!$on_remote && !$on_local) {
+            log_info("$who: -$name remote+local = drop");
+            delete $track{_track_key($channel, $name)};
+            $folded->{$name} = 1;
+            next;
+        }
+        if (!$on_local) {
+            log_info("$who: -$name local") if $from_resume;
+            next;
+        }
+        log_info("$who: -$name remote") if $from_resume;
+        $new->{$name} = 1;
+        push @retain, $name;
+    }
+    return @retain;
+}
+
+# undef when this channel has no local list. An empty hash is a
+# finished walk that found no mailboxes.
+sub _local_names_for_channel {
+    my ($channel, $rc_text) = @_;
+    $rc_text = $LIST_RC if !defined $rc_text && defined $LIST_RC;
+    my $rc = defined $rc_text ? $rc_text : _read_mbsyncrc_text();
+    return undef if !defined $rc || $rc eq '';
+    my $store = _near_maildir($rc, $channel);
+    return undef unless $store;
+    my $sub = lc($store->{subfolders} // '');
+    return undef if $sub ne '' && $sub ne 'verbatim';
+    my $path = $store->{path} // '';
+    return undef if $path eq '' || -l $path || !-d $path;
+    return { map { $_ => 1 } local_mailbox_names($store) };
+}
+
+sub arm_local_list { $LOCAL_LIST = 1; }
+
+sub enable_local_list_for_test { $LOCAL_LIST = $_[0] ? 1 : 0; }
+
+sub set_list_rc_for_test { $LIST_RC = $_[0]; }
+
+# Pause can outlast the saved LIST clock. On resume, remember the
+# local names and make LIST due now. The missing-mailbox lines wait
+# until that LIST returns, and a name is dropped only when both
+# sides lack it. $rc_text is the test's copy of the mbsync config.
+sub resume_folder_lists {
+    my ($now, $rc_text) = @_;
+    $now //= time();
+    my %ch;
+    for my $c (keys %folder_lists) {
+        $ch{$c} = 1 if defined $c && $c ne '';
+    }
+    for my $id (keys %track) {
+        my ($c) = split /\0/, $id, 2;
+        $ch{$c} = 1 if defined $c && $c ne '';
+    }
+    for my $acc (values %accounts) {
+        next unless ref $acc eq 'HASH';
+        my $c = $acc->{mbsync_channel} // '';
+        $ch{$c} = 1 if $c ne '';
+    }
+    my $rc;
+    for my $channel (sort keys %ch) {
+        $list_next{$channel} = 0;
+        my @tracked = _tracked_box_names($channel);
+        my $who = _log_name($channel);
+        if (!@tracked) {
+            log_info("$who: listing remotely");
+            next;
+        }
+        $rc = defined $rc_text ? $rc_text : _read_mbsyncrc_text()
+            unless defined $rc;
+        my $store = _near_maildir($rc, $channel);
+        if (!$store) {
+            log_info("$who: listing remotely");
+            next;
+        }
+        my $sub = lc($store->{subfolders} // '');
+        if ($sub ne '' && $sub ne 'verbatim') {
+            log_info("$who: local folders not listed");
+            next;
+        }
+        if (-l ($store->{path} // '') || !-d ($store->{path} // '')) {
+            log_info("$who: local store missing, listing remotely");
+            next;
+        }
+        my @local = local_mailbox_names($store);
+        $resume_local{$channel} = { map { $_ => 1 } @local };
+        log_info("$who: " . scalar(@local) . " local folders, listing remotely");
+    }
+    return;
+}
+
+# A missing clock means this start has not listed the channel yet.
+sub list_is_due {
+    my ($channel, $now) = @_;
+    return 0 unless defined $channel && $channel ne '';
+    $now //= time();
+    my $due = $list_next{$channel};
+    return 1 if !defined $due || $due <= $now;
+    return 0;
+}
+
+# One LIST line, or the continuation of a literal mailbox name.
+# $pend->{need} is the number of bytes still owed by a {n} literal.
+sub parse_list_line {
+    my ($line, $pend) = @_;
+    $pend //= {};
+    return unless defined $line;
+    if ($pend->{need}) {
+        my $name = substr($line, 0, $pend->{need});
+        $pend->{need} = 0;
+        return { name => $name, attrs => $pend->{attrs} // [] };
+    }
+    return unless $line =~ /^\*\s+LIST\s+\(([^)]*)\)\s+(\S+)\s+(.+)$/i;
+    # Copy the captures first. The attribute scan is another match
+    # and would clear $1 and $3.
+    my ($attrtext, $rest) = ($1, $3);
+    my @attrs = $attrtext =~ /\\[A-Za-z]+/g;
+    $rest =~ s/\s+\z//;
+    if ($rest =~ /^\{(\d+)\}$/) {
+        $pend->{need}  = $1 + 0;
+        $pend->{attrs} = \@attrs;
+        return;
+    }
+    return { name => _unquote_mbox($rest), attrs => \@attrs };
+}
+
+sub _unquote_mbox {
+    my ($s) = @_;
+    $s = '' unless defined $s;
+    if ($s =~ /\A"(.*)"\z/s) {
+        $s = $1;
+        $s =~ s/\\(["\\])/$1/g;
+    }
+    return $s;
+}
+
+# Seconds until a quiet pulse socket should send NOOP. The floor
+# keeps the caller from spinning when the 30s mark has already passed.
+sub noop_wait {
+    my ($last, $now) = @_;
+    $now //= time();
+    $last = $now unless defined $last;
+    my $slice = 30 - ($now - $last);
+    return 0.05 if $slice < 0.05;
+    return $slice;
+}
+
+# Text appended to a drop log. Empty when the server sent no BYE.
+sub bye_suffix {
+    my ($bye) = @_;
+    return '' unless defined $bye && $bye =~ /\S/;
+    $bye = scrub($bye);
+    $bye =~ s/\s+/ /g;
+    $bye =~ s/\A //;
+    $bye =~ s/ \z//;
+    return '' if $bye eq '';
+    $bye = substr($bye, 0, 160);
+    return ": $bye";
+}
+
+# Apply one IDLE notice to the remembered total. Returns 1 when the
+# folder should sync. $hyper schedules a live removal as well.
+sub imsg_mail_line {
+    my ($job, $line, $hyper) = @_;
+    return 0 unless ref $job eq 'HASH' && defined $line && $line ne '';
+    if (ref $job->{watch} ne 'HASH') {
+        $job->{watch} = {};
+        $job->{watch}{messages} = $job->{total} if defined $job->{total};
+    }
+    my $sync = idle_sync_decision($job->{watch}, $line, $hyper ? 1 : 0);
+    if (defined $job->{watch}{messages}) {
+        $job->{total} = $job->{watch}{messages};
+    } else {
+        delete $job->{total};
+    }
+    return $sync ? 1 : 0;
+}
+
 sub probes_due {
     my ($acc, $now) = @_;
     return 0 unless $acc;
@@ -4905,7 +5145,7 @@ sub imsg_conn_limit_cap {
 sub requeue_after_conn_limit {
     my ($rec) = @_;
     return unless ref $rec eq 'HASH' && ref $rec->{args} eq 'ARRAY';
-    my $now = time();
+    my $now = _sched_now();
     my $n = 0;
     for my $arg (@{ $rec->{args} }) {
         next unless defined $arg && $arg =~ /^([^:]+):(.+)$/;
@@ -5734,19 +5974,20 @@ sub _near_maildir {
     return if $near eq '';
     my $stores = _mbsync_named($secs, 'maildirstore');
     my $store = $stores->{$near} or return;
-    my ($path, $inbox) = ('', '');
+    my ($path, $inbox, $subfolders) = ('', '', '');
     for my $line (@{ $store->{lines} }) {
         my @tok = _mbsync_tokens($line);
         next unless @tok;
         $path  = $tok[1] // '' if lc $tok[0] eq 'path';
         $inbox = $tok[1] // '' if lc $tok[0] eq 'inbox';
+        $subfolders = $tok[1] // '' if lc $tok[0] eq 'subfolders';
     }
     $path  = _expand_home($path);
     $inbox = _expand_home($inbox);
     return if $path eq '';
     $path =~ s{/+$}{};
     $inbox =~ s{/+$}{} if $inbox ne '';
-    return { path => $path, inbox => $inbox };
+    return { path => $path, inbox => $inbox, subfolders => $subfolders };
 }
 
 sub _read_mbsyncrc_text {
@@ -5783,6 +6024,54 @@ sub _box_dir {
     my $path = $store->{path} // '';
     return '' if $path eq '';
     return "$path/$box";
+}
+
+# A maildir has a real cur directory. A symlink is not one.
+sub _is_maildir {
+    my ($dir) = @_;
+    return 0 if !defined $dir || $dir eq '' || $dir !~ m{^/};
+    return 0 if $dir =~ m{(^|/)\.\.(/|$)};
+    return 0 if -l $dir || !-d $dir;
+    return 0 if -l "$dir/cur" || !-d "$dir/cur";
+    return 1;
+}
+
+# Mailbox names under a near store. The store root is not a mailbox.
+# Subfolders Verbatim is one directory level per name component.
+sub local_mailbox_names {
+    my ($store) = @_;
+    return () unless ref $store eq 'HASH';
+    my $path = $store->{path} // '';
+    return () if $path eq '' || $path !~ m{^/};
+    $path =~ s{/+$}{};
+    my %names;
+    my $inbox = $store->{inbox} // '';
+    $inbox =~ s{/+$}{} if $inbox ne '';
+    $names{INBOX} = 1 if $inbox ne '' && _is_maildir($inbox);
+    return sort keys %names if -l $path || !-d $path;
+    my @stack = ($path);
+    my $seen  = 0;
+    while (@stack) {
+        last if ++$seen > 10000;
+        my $dir = pop @stack;
+        next if -l $dir || !-d $dir;
+        if ($dir ne $path && _is_maildir($dir)) {
+            my $box = _box_under_store($dir, { path => $path, inbox => '' });
+            $names{$box} = 1 if defined $box && $box ne '';
+        }
+        opendir my $dh, $dir or next;
+        my @sub;
+        while (my $ent = readdir $dh) {
+            next if $ent eq '.' || $ent eq '..';
+            next if $ent eq 'cur' || $ent eq 'new' || $ent eq 'tmp';
+            my $full = "$dir/$ent";
+            next if -l $full || !-d $full;
+            push @sub, $full;
+        }
+        closedir $dh;
+        push @stack, @sub;
+    }
+    return sort keys %names;
 }
 
 sub _sole_box_arg {
@@ -5867,7 +6156,7 @@ sub recover_sync_state {
         return 0;
     }
     log_warn("$channel: $box sync state removed, retry");
-    my $now = time();
+    my $now = _sched_now();
     queue_folder($channel, $box, $now, $now + 1);
     return 1;
 }
@@ -5994,6 +6283,50 @@ sub _box_id {
     return $channel . "\0" . $folder;
 }
 
+# Last mbsync of each watched folder. A restart reads this so the
+# startup sync does not repeat a run still inside that folder's
+# resync time. The default resync is 12 hours.
+sub _named_last_load {
+    return unless defined $NAMED_LAST_FILE && -f $NAMED_LAST_FILE;
+    open my $fh, '<', $NAMED_LAST_FILE or return;
+    while (<$fh>) {
+        chomp;
+        next if /^\s*#/ || /^\s*$/;
+        my ($ch, $box, $when) = split /\t/, $_, 3;
+        next unless defined $ch && $ch ne '' && $ch !~ /[\s:]/;
+        next unless defined $box && $box ne '';
+        next unless defined $when && $when =~ /^[\d.]+$/;
+        $box_last_run{_box_id($ch, _decode_box($box))} = $when + 0;
+    }
+    close $fh;
+    _state_mark($NAMED_LAST_FILE);
+}
+
+sub _named_last_save {
+    return if $DRY_RUN;
+    return unless defined $NAMED_LAST_FILE && $NAMED_LAST_FILE ne '';
+    my $dir = dirname($NAMED_LAST_FILE);
+    make_path($dir, { mode => 0700 }) if $dir ne '' && $dir ne '.';
+    my $old = umask 077;
+    open my $fh, '>', $NAMED_LAST_FILE or do {
+        umask $old;
+        log_error("Cannot write $NAMED_LAST_FILE: $!");
+        return;
+    };
+    print $fh "# channel\tbox\tlast\n";
+    for my $id (sort keys %box_last_run) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch ne '' && $ch !~ /[\s:]/;
+        next unless defined $box && $box ne '';
+        my $last = $box_last_run{$id};
+        next unless defined $last && $last > 0;
+        print $fh $ch, "\t", _encode_box($box), "\t", _stat_num($last), "\n";
+    }
+    close $fh;
+    umask $old;
+    _state_mark($NAMED_LAST_FILE);
+}
+
 my $NAMED_PRIMED = 0;
 
 sub reset_schedule_for_test {
@@ -6036,7 +6369,9 @@ sub queue_folder {
     $batch{$channel}{deadline} = $deadline_if_new;
 }
 
-# folderN is queued once at startup. Reload does not queue it again.
+# folderN is considered once at startup. Reload does not queue it
+# again. A folder still inside its resync time is left until that
+# time, so a restart does not sync it again.
 sub prime_named_folders {
     my ($now) = @_;
     $now //= time();
@@ -6047,7 +6382,9 @@ sub prime_named_folders {
         next if $acc->{disabled};
         my $channel = $acc->{mbsync_channel} // '';
         next if $channel eq '';
-        my @names;
+        my @due;
+        my $kept = 0;
+        my $newest = 0;
         for my $folder (@{ $acc->{folders} // [] }) {
             my $box = $folder->{name};
             next unless defined $box && $box ne '';
@@ -6055,10 +6392,25 @@ sub prime_named_folders {
             $box_gap{$id}     = $folder->{debounce} // 0;
             $box_wait{$id}    = 0;
             $box_pending{$id} = 0;
+            my $limit = $folder->{resync};
+            $limit = default_resync() unless defined $limit && $limit >= 60;
+            my $last = $box_last_run{$id} // 0;
+            if ($last && $now < $last + $limit) {
+                $kept++;
+                $newest = $last if $last > $newest;
+                next;
+            }
             queue_folder($channel, $box, $now, $now);
-            push @names, $box;
+            push @due, $box;
         }
-        log_info("$name: startup sync " . join(' ', @names)) if @names;
+        log_info("$name: startup sync " . join(' ', @due)) if @due;
+        if ($kept && !@due) {
+            my $ago = int($now - $newest);
+            $ago = 0 if $ago < 0;
+            log_info("$name: startup sync skipped, last ${ago}s ago");
+        } elsif ($kept) {
+            log_info("$name: startup sync kept $kept within resync");
+        }
     }
 }
 
@@ -6088,7 +6440,7 @@ sub _seconds_until {
 sub note_mail_event {
     my ($channel, $folder, $gap, $wait, $now) = @_;
     return unless defined $channel && $channel ne '' && defined $folder && $folder ne '';
-    $now  //= time();
+    $now = _sched_now($now);
     $wait //= 0;
     $gap  //= 0;
     my $id = _box_id($channel, $folder);
@@ -6126,6 +6478,7 @@ sub promote_pending {
 sub take_due_batches {
     my ($now, $limit) = @_;
     my @jobs;
+    my $named_ran = 0;
     return @jobs if defined $limit && $limit <= 0;
     for my $channel (sort keys %batch) {
         my $deadline = $batch{$channel}{deadline};
@@ -6152,11 +6505,13 @@ sub take_due_batches {
             $box_pending{$id}  = 0;
         }
         delete $batch{$channel};
+        $named_ran = 1;
         push @jobs, {
             args => [ map { "$channel:$_" } @folders ],
             wait => $wait,
         };
     }
+    _named_last_save() if $named_ran;
     return @jobs;
 }
 
@@ -7194,7 +7549,7 @@ sub due_pulse_channels {
 # finish_track_job so each folder keeps its own clock.
 sub finish_pulse_channel {
     my ($ch, $now) = @_;
-    $now //= time();
+    $now = _sched_now($now);
     return unless defined $ch && $ch ne '';
     my $sweep = _pulse_sweep_for_channel($ch) // 3600;
     $sweep = 1 if $sweep < 1;
@@ -7381,7 +7736,7 @@ sub finish_track_job {
     my ($rec, $status, $real, $text, $now) = @_;
     return unless ref $rec eq 'HASH' && defined $rec->{track};
     my $id = $rec->{track};
-    $now //= time();
+    $now = _sched_now($now);
     my ($channel, $box) = split /\0/, $id, 2;
     $list_next{$channel} = 0 if defined $channel && $channel ne '' && $status;
     my $row = $track{$id} or return;
@@ -7706,7 +8061,7 @@ sub note_status_sample {
     my ($channel, $box, $messages, $uidnext, $now) = @_;
     return '' if !defined $channel || $channel eq '';
     return '' if !defined $box || $box eq '';
-    $now //= time();
+    $now = _sched_now($now);
     my $rec = $track{ _track_key($channel, $box) } or return '';
     if (!defined $messages) {
         $rec->{await_sync} = 1;
@@ -7807,9 +8162,58 @@ sub operations_paused {
     return pause_path() ? 1 : 0;
 }
 
+# Pause freezes the schedule clock. A stamp made while paused is
+# measured from when the pause began, and the resume shift adds the
+# elapsed pause so that offset falls after the pause.
+sub _sched_now {
+    my ($now) = @_;
+    return $pause_since if defined $pause_since;
+    return $now if defined $now;
+    return time();
+}
+
+# Move mbsync clocks that were still ahead. A clock at or before the
+# pause began stays where it is, so work that was already due still runs.
+sub _shift_mbsync_clocks {
+    my ($since, $delta) = @_;
+    return if !defined $since || !defined $delta || $delta <= 0;
+    for my $ch (keys %batch) {
+        my $deadline = $batch{$ch}{deadline};
+        next unless defined $deadline && $deadline > $since;
+        $batch{$ch}{deadline} = $deadline + $delta;
+    }
+    my $named = 0;
+    for my $id (keys %box_last_run) {
+        my $last = $box_last_run{$id};
+        next unless defined $last && $last > 0;
+        $box_last_run{$id} = $last + $delta;
+        $named = 1;
+    }
+    for my $id (keys %track) {
+        my $rec = $track{$id} or next;
+        $rec->{next} += $delta
+            if defined $rec->{next} && $rec->{next} > $since;
+        $rec->{confirm} += $delta
+            if defined $rec->{confirm} && $rec->{confirm} > $since;
+    }
+    my $pulse = 0;
+    for my $ch (keys %PULSE_LAST) {
+        my $last = $PULSE_LAST{$ch};
+        next unless defined $last && $last > 0;
+        $PULSE_LAST{$ch} = $last + $delta;
+        $pulse = 1;
+    }
+    _pulse_last_save() if $pulse;
+    _named_last_save() if $named;
+    return;
+}
+
 sub _pause_gate {
+    my ($now) = @_;
+    $now //= time();
     my $path = pause_path();
     if ($path || $CTL_PAUSE) {
+        $pause_since //= $now;
         unless ($pause_announced) {
             if ($path) {
                 log_info("pause file $path detected, idling operations");
@@ -7821,8 +8225,14 @@ sub _pause_gate {
         return 1;
     }
     if ($pause_announced) {
+        my $since = $pause_since;
+        undef $pause_since;
+        my $delta = defined $since ? $now - $since : 0;
+        _shift_mbsync_clocks($since, $delta) if defined $since && $delta > 0;
         log_info('pause cleared, mbsync resuming');
         $pause_announced = 0;
+        resume_folder_lists();
+        save_track_file() if defined $since && $delta > 0;
     }
     return 0;
 }
@@ -7844,7 +8254,8 @@ my $HOT_PUMP   = 0;
 sub _pump_hot {
     my ($now) = @_;
     return if $HOT_PUMP;
-    return if shutdown_phase() || _pause_gate();
+    $now //= time();
+    return if shutdown_phase() || _pause_gate($now);
     $HOT_PUMP = 1;
     eval {
         $now //= time();
@@ -7860,6 +8271,7 @@ sub _pump_hot {
 sub pump_schedule {
     my ($now) = @_;
     return unless $LIVE;
+    $now //= time();
     if ($PUMP_DEPTH) {
         _pump_hot($now);
         return;
@@ -7867,9 +8279,8 @@ sub pump_schedule {
     $PUMP_DEPTH++;
     my $err;
     eval {
-        $now //= time();
         my $phase = shutdown_phase();
-        unless ($phase || _pause_gate()) {
+        unless ($phase || _pause_gate($now)) {
             for my $job (due_mbsync_jobs($now, slots_for_hot($now))) {
                 trigger_mbsync($job->{wait}, @{ $job->{args} });
             }
@@ -9049,6 +9460,9 @@ sub one_iteration {
     my @ready = _handles_ready($wait);
     # A HUP that arrived during select is delivered before this call.
     apply_reload();
+    # The pause file can appear during the wait. Arm it before mail
+    # is queued, or the new mail is stamped on the wall clock.
+    _pause_gate(time());
     # Drain ready sockets before housekeeping sends DONE or NOOP.
     my $want_info = 0;
     for my $sock (@ready) {
@@ -9839,6 +10253,8 @@ sub open_state_dir {
         if !defined $CONN_TIME_FILE || $CONN_TIME_FILE eq '';
     $PULSE_LAST_FILE = "$STATE_DIR/pulse-last"
         if !defined $PULSE_LAST_FILE || $PULSE_LAST_FILE eq '';
+    $NAMED_LAST_FILE = "$STATE_DIR/named-last"
+        if !defined $NAMED_LAST_FILE || $NAMED_LAST_FILE eq '';
     $TRACK_FILE = "$STATE_DIR/track"
         if !defined $TRACK_FILE || $TRACK_FILE eq '';
     $CONN_LIMIT_FILE = "$STATE_DIR/conn-limit"
@@ -9860,6 +10276,7 @@ sub open_state_dir {
     load_track_file();
     _pulse_last_load();
     _apply_pulse_last();
+    _named_last_load();
     _conn_limit_load();
 }
 
@@ -10178,6 +10595,11 @@ sub pulse_snapshot_for_test {
         next     => {},
     };
 }
+sub pulse_last_for_test {
+    my ($ch) = @_;
+    return $PULSE_LAST{$ch};
+}
+
 sub set_pulse_next_for_test {
     my ($ch, $when) = @_;
     for my $id (keys %track) {
@@ -10332,6 +10754,7 @@ sub set_state_dir_for_test {
     $MBSYNC_REAL_FILE = "$dir/mbsync-real";
     $CONN_TIME_FILE   = "$dir/conn-time";
     $PULSE_LAST_FILE  = "$dir/pulse-last";
+    $NAMED_LAST_FILE  = "$dir/named-last";
     $TRACK_FILE       = "$dir/track";
     $KNOWN_HOSTS      = "$dir/known_hosts";
     $LEARNED          = "$dir/learned";
@@ -10339,6 +10762,7 @@ sub set_state_dir_for_test {
     load_track_file();
     _pulse_last_load();
     _apply_pulse_last();
+    _named_last_load();
     _conn_limit_load();
 }
 
@@ -10376,8 +10800,12 @@ sub reset_track_for_test {
     %folder_lists     = ();
     %list_next        = ();
     %colon_noted      = ();
+    %resume_local     = ();
+    $LOCAL_LIST       = 0;
+    undef $LIST_RC;
     $track_cfg        = _blank_track();
     $pause_announced  = 0;
+    undef $pause_since;
     $shutdown_reason  = '';
     $shutdown_waiting = 0;
     $SHUTDOWN         = 0;

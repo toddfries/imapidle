@@ -14,7 +14,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: November 25 2026 $
+.Dd $Mdocdate: December 1 2026 $
 .Dt IMAPIDLE.CONF 5
 .Os
 .Sh NAME
@@ -425,6 +425,11 @@ The resync time is whole seconds, at least 60, and defaults to
 A smaller value rejects the file.
 The priority gap still applies, so a short resync time waits out
 that gap before the folder is synced.
+A start syncs the folder only when this time has passed since the
+run recorded in
+.Pa ~/.local/imapidle/named-last .
+A restart inside the interval does not sync it again.
+A folder with no saved run is synced on that start.
 .It Va folder
 Used only when no
 .Va folderN
@@ -635,7 +640,11 @@ The weekly confirmation does, because it runs
 .Pp
 Named
 .Va folderN
-mailboxes are still queued at startup.
+mailboxes are queued at startup when their resync time has passed
+since the run stored in
+.Pa ~/.local/imapidle/named-last .
+A restart inside that interval leaves them until the time elapses.
+A mailbox with no saved run is queued on that start.
 When
 .Va connections
 is above 1 and a pulse mailbox is due to sync, one slot stays
@@ -748,8 +757,11 @@ the same quarter spread used when a tracked wait grows.
 .It Va list
 Seconds between mailbox lists on the primary IMAP connection.
 The default is 259200, three days.
-A folder the server drops is logged and not synced until a later list
-includes it.
+When the local store can be listed, a mailbox is dropped
+only if that list and the local store both lack it.
+A pause that ends compares them before this interval
+and logs which side is missing.
+With no local list, a name the server drops is not tracked.
 .It Va id
 Seconds between
 .Cm ID
@@ -917,6 +929,8 @@ and
 hold new
 .Sy mbsync
 runs while any one of them exists.
+Clocks that are still ahead move forward by the length of the pause.
+A clock that was already due stays due.
 .Pa ~/tmp/shutdown
 and the same two suffixes shut the daemon down after the current
 .Sy mbsync
@@ -1011,6 +1025,17 @@ of each tracked mailbox, including a pulse mailbox, and when
 the next folder list is due.
 Written on shutdown.
 A later start uses those clocks.
+The file mode is 0600 when
+.Nm imapidle
+creates it.
+.It Pa ~/.local/imapidle/named-last
+The last time each watched folder was handed to
+.Sy mbsync .
+One channel, mailbox, and time per line.
+A start syncs the folder when its resync time has passed
+since this time.
+A restart inside the interval leaves it until that time.
+A folder with no saved run is synced on that start.
 The file mode is 0600 when
 .Nm imapidle
 creates it.

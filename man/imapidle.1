@@ -14,7 +14,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: November 25 2026 $
+.Dd $Mdocdate: December 1 2026 $
 .Dt IMAPIDLE 1
 .Os
 .Sh NAME
@@ -73,6 +73,10 @@ followed by its account and folder.
 A pulse process is
 .Ql imapidle: account
 followed by its account.
+.Xr rcctl 8
+matches
+.Ql imapidle: parent
+and does not match the hub or a worker.
 .Pp
 The hub resolves each server name and keeps the addresses in
 .Pa ~/.local/imapidle/dnscache.db .
@@ -581,6 +585,30 @@ processes until it is removed.
 IMAP keeps running.
 The loop sleeps a second while that file is present,
 so a due mailbox does not busy-poll.
+.Sy mbsync
+clocks that are still ahead move forward by the length
+of the pause.
+A clock that was already due stays due.
+Mail that arrives during the pause keeps its combine wait,
+measured from when the pause ends.
+When that pause ends, each channel that already tracks
+mailboxes is listed on the local store.
+The server is asked for
+.Cm LIST
+without waiting for the saved list time.
+Those two results are compared before a missing mailbox
+is logged.
+A name gone only on this machine is logged as
+.Ql -name local
+and stays tracked.
+A name gone only on the server is logged as
+.Ql -name remote
+and stays tracked.
+A name gone on both sides is logged as
+.Ql -name remote+local = drop
+and is no longer tracked.
+A later list uses that same rule when the local store
+can be listed.
 A shutdown file uses the same finish path as
 .Dv SIGTERM .
 .Pp
@@ -634,6 +662,10 @@ and
 .Cm STATUS
 and does not enter
 .Cm IDLE .
+About every 30 seconds that connection sends
+.Cm NOOP ,
+so a quiet server is noticed before the next
+.Cm STATUS .
 Every mailbox that list returns is synced as its own
 .Pa mbsync channel:box .
 An empty mailbox uses the tracked empty interval and the weekly
@@ -799,6 +831,9 @@ A server
 including
 .Cm AccessTokenExpired ,
 does not raise it.
+The drop log includes that
+.Cm BYE
+text.
 Deleting the learned
 .Va io
 field returns that server to 45 seconds and keeps its NOTIFY and
@@ -806,6 +841,11 @@ ID record.
 The running process notices that on its next stat.
 The new limit is used on the next connect and the next read.
 A dropped session does not raise the limit.
+A session that has been up for 30 seconds is tried again
+after about 2 seconds.
+A session that ends sooner waits twice as long on each
+failure, up to 30 seconds.
+A closed worker is dropped and the hub keeps running.
 The TLS handshake uses the same deadline.
 A handshake timeout does not raise it.
 The socket is non-blocking.
@@ -904,6 +944,12 @@ run, after the 5 second wait.
 The folder is also scheduled when its resync time has passed since
 its last sync.
 The default is 12 hours, and the priority gap still applies.
+A start queues each watched folder when that resync time has
+passed since its last run.
+The time is kept in
+.Pa ~/.local/imapidle/named-last .
+A restart inside the interval does not sync the folder again.
+A folder with no saved run is synced on that start.
 .Sy imapidlectl(1)
 lists that last start and the time the resync interval next
 elapses.
@@ -993,6 +1039,8 @@ and
 .Cm stop
 sends
 .Dv SIGTERM .
+Those commands match the process title
+.Ql imapidle: parent .
 .It Pa ~/.local/imapidle/
 State directory, mode 0700.
 .It Pa ~/.local/imapidle/dnscache.db
@@ -1101,6 +1149,17 @@ The key is the same
 .Cm sha1 -b
 token.
 An older base64 key is still read.
+.It Pa ~/.local/imapidle/named-last
+The last time each watched folder was handed to
+.Sy mbsync .
+One channel, mailbox, and time per line.
+A start syncs the folder when its resync time has passed
+since this time.
+A restart inside the interval leaves it until that time.
+A folder with no saved run is synced on that start.
+The file mode is 0600 when
+.Nm
+creates it.
 .It Pa ~/.local/imapidle/pulse-last
 The last time an
 .Sy mbsync
@@ -1119,6 +1178,7 @@ plus a quarter spread drawn for that mailbox.
 While any of these exists, no new
 .Sy mbsync
 is started.
+Clocks that are still ahead move by that same time.
 .It Pa ~/tmp/shutdown
 .It Pa ~/tmp/shutdown.mail
 .It Pa ~/tmp/shutdown.imapidle

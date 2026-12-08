@@ -330,6 +330,11 @@ sub _imap {
 				} elsif ($line eq 'DONE' && $idle ne '') {
 					print $c "$idle OK idle done\r\n";
 					$idle = '';
+				} elsif ($line =~ /^(\S+) LIST\b/i) {
+					print $c "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n";
+					print $c "$1 OK list\r\n";
+				} elsif ($line =~ /^(\S+) NOOP\b/i) {
+					print $c "$1 OK noop\r\n";
 				} elsif ($line =~ /^(\S+) LOGOUT\b/i) {
 					print $c "* BYE\r\n";
 					print $c "$1 OK logout\r\n";

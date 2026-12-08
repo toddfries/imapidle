@@ -31,6 +31,8 @@ use constant {
 	IMSG_DROP     => 9,
 	IMSG_PROBE    => 10,
 	IMSG_COUNT    => 11,
+	IMSG_LIST     => 12,
+	IMSG_FOLDERS  => 13,
 	IMSG_MAX      => 262144,
 };
 

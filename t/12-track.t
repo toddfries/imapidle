@@ -1161,6 +1161,63 @@ like($stop_log, qr/shutdown file \Q$stop\E detected, finishing mbsync/, 'startup
 like($stop_log, qr/shutdown complete/, 'startup says shutdown is done');
 unlike($stop_log, qr/IDLE|daemonizing|-> /, 'startup does not open IDLE or daemonize');
 
+# A pause slides mbsync clocks that are still ahead. Work that was
+# already due stays due. Mail arriving during the pause is stamped
+# at the pause start, then lands its combine time after resume.
+unlink $stop;
+reset_schedule_for_test();
+reset_track_for_test();
+clear_children_for_test();
+@forked = ();
+set_state_dir_for_test("$dir/shift-state");
+set_list_next_for_test('shiftch', 5000);
+set_track_due_for_test('shiftch', 'Later', 1500);
+set_track_due_for_test('shiftch', 'Due', 900);
+set_track_due_for_test('shiftch', 'Empty', 900);
+set_track_confirm_for_test('shiftch', 'Later', 1800);
+claim_channel_for_test('shiftch');
+set_next_try_for_test('shiftch', 4242);
+_pulse_note_exit('shiftch', 700);
+note_mail_event('gapch', 'Box', 420, 0, 800);
+due_mbsync_jobs(805);
+my $shift_pause = "$dir/run/pause.mail";
+open $fh, '>', $shift_pause or die "shift pause: $!";
+close $fh;
+pump_schedule(1000);
+note_mail_event('hotshift', 'New', 0, 0, 9000);
+is(schedule_deadline('hotshift'), 1005,
+    'mail during a pause is stamped at the pause start');
+note_status_sample('shiftch', 'Empty', 0, 1, 9000);
+my ($empty_before) = grep { $_->{box} eq 'Empty' } track_rows_for_test();
+is($empty_before->{next}, 1000 + 86400,
+    'an empty sample during a pause uses the pause start');
+my $confirm_before = $empty_before->{confirm};
+unlink $shift_pause;
+@forked = ();
+pump_schedule(1300);
+my %shift_next = map { $_->{box} => $_ } track_rows_for_test();
+is($shift_next{Later}{next}, 1800, 'a future track clock slides by the pause');
+is($shift_next{Later}{confirm}, 2100, 'a future confirm clock slides by the pause');
+is($shift_next{Due}{next}, 900, 'a track clock that was already due stays due');
+is($shift_next{Empty}{next}, $empty_before->{next} + 300,
+    'an empty clock stamped during the pause slides to after resume');
+is($shift_next{Empty}{confirm}, $confirm_before + 300,
+    'a confirm stamped during the pause slides by the same amount');
+is(schedule_deadline('hotshift'), 1305,
+    'paused mail waits its combine time after resume');
+is(list_next_for_test('shiftch'), 0, 'resume still lists immediately');
+is(account_next_try('shiftch'), 4242, 'an account reconnect clock stays put');
+is(pulse_last_for_test('shiftch'), 1000,
+    'a pulse exit time moves forward by the pause');
+like(slurp("$dir/shift-state/named-last"), qr/^gapch\tBox\t1105$/m,
+    'a pause slides the saved startup clock');
+is_deeply([map { $_->[0] } map { $_->{args} } @forked], ['shiftch:Due'],
+    'only the mailbox that was already due starts at resume');
+set_foreground_for_test(1);
+my $gap_kept = capture(sub { note_mail_event('gapch', 'Box', 420, 0, 1300); });
+set_foreground_for_test(0);
+like($gap_kept, qr/kept\s+Box/, 'the per-folder gap is measured after the pause');
+
 set_trigger_hook_for_test(undef);
 set_verbose_for_test(0);
 set_foreground_for_test(0);

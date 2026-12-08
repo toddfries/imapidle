@@ -88,10 +88,10 @@ sub _loop {
 		$armed_at = time() if $did > 0;
 		while (defined(my $line = _take($fh))) {
 			if ($line =~ /^\* BYE\b/i) {
-				_drop($ib, $account, $folder);
+				_drop($ib, $account, $folder, $line);
 				return;
 			}
-			_note_exists($ib, $account, $folder, \$total, $line);
+			_note_mail_line($ib, $account, $folder, $line);
 		}
 		my $slice = 30 - (time() - $armed_at);
 		$slice = 0.05 if $slice < 0.05;
@@ -102,7 +102,7 @@ sub _loop {
 				1;
 			};
 			if (!$ok) {
-				_drop($ib, $account, $folder);
+				_drop($ib, $account, $folder, _bye_from($@));
 				return;
 			}
 			$armed_at = time();
@@ -144,10 +144,12 @@ sub _commands {
 		}
 	}
 	my @probe;
+	my $want_list = 0;
 	for my $msg (@msgs) {
 		push @probe, $msg if $msg->{type} == IMAPIDLE::IMSG_PROBE;
+		$want_list = 1 if $msg->{type} == IMAPIDLE::IMSG_LIST;
 	}
-	return 0 unless @probe;
+	return 0 unless @probe || $want_list;
 	my $ok = eval {
 		_rearm_done($fh, $tag_ref, $ib, $account, $folder, $total_ref);
 		for my $msg (@probe) {
@@ -163,38 +165,79 @@ sub _commands {
 				uidnext  => $uidnext,
 			}));
 		}
+		_send_folders($ib, $fh, $account) if $want_list;
 		$$tag_ref = _cmd($fh, 'IDLE');
 		_until_plus($fh, $$tag_ref);
 		1;
 	};
 	if (!$ok) {
-		_drop($ib, $account, $folder);
+		_drop($ib, $account, $folder, _bye_from($@));
 		return -1;
 	}
 	return 1;
 }
 
-sub _note_exists {
-	my ($ib, $account, $folder, $total_ref, $line) = @_;
-	return unless defined $line && $line =~ /^\* (\d+) EXISTS\b/i;
-	my $n = $1 + 0;
-	if ($n > $$total_ref) {
-		$$total_ref = $n;
-		$ib->send(IMAPIDLE::IMSG_MAIL, IMAPIDLE::json_encode({
-			account => $account,
-			folder  => $folder,
-			total   => $$total_ref,
-		}));
-	} else {
-		$$total_ref = $n;
-	}
+# EXISTS, EXPUNGE, and VANISHED go to the hub. The hub remembers the
+# total and decides whether the line schedules a sync.
+sub _note_mail_line {
+	my ($ib, $account, $folder, $line) = @_;
+	return unless defined $line;
+	return unless $line =~ /^\*\s+\d+\s+(EXISTS|EXPUNGE)\b/i
+	    || $line =~ /^\*\s+VANISHED\b/i;
+	$ib->send(IMAPIDLE::IMSG_MAIL, IMAPIDLE::json_encode({
+		account => $account,
+		folder  => $folder,
+		line    => $line,
+	}));
 	return;
+}
+
+sub _bye_from {
+	my ($err) = @_;
+	return unless defined $err && $err =~ /(\* BYE[^\n]*)/;
+	return $1;
+}
+
+sub _send_folders {
+	my ($ib, $fh, $account) = @_;
+	my $payload = _folders_payload($fh);
+	$payload->{account} = $account;
+	$ib->send(IMAPIDLE::IMSG_FOLDERS, IMAPIDLE::json_encode($payload));
+	return;
+}
+
+sub _folders_payload {
+	my ($fh) = @_;
+	my $names = eval { _list_names($fh) };
+	my $err = $@;
+	if ($err) {
+		die $err if $err =~ /^bye / || $err =~ /imap closed/ || $err =~ /imap timeout/;
+		$err = main::scrub($err);
+		$err =~ s/\s+/ /g;
+		$err =~ s/\A //;
+		$err =~ s/ \z//;
+		$err = substr($err, 0, 120);
+		return { ok => 0, error => $err };
+	}
+	return { ok => 1, names => $names };
+}
+
+sub _list_names {
+	my ($fh) = @_;
+	my $tag = _cmd($fh, 'LIST "" "*"');
+	my @recs;
+	my $pend = {};
+	_until_tag($fh, $tag, sub {
+		my $rec = main::parse_list_line($_[0], $pend);
+		push @recs, $rec if $rec && defined $rec->{name} && $rec->{name} ne '';
+	});
+	return \@recs;
 }
 
 sub _rearm_done {
 	my ($fh, $tag_ref, $ib, $account, $folder, $total_ref) = @_;
 	my $on = sub {
-		_note_exists($ib, $account, $folder, $total_ref, $_[0]);
+		_note_mail_line($ib, $account, $folder, $_[0]);
 	};
 	_send($fh, 'DONE');
 	_until_tag($fh, $$tag_ref, $on);
@@ -224,12 +267,16 @@ sub _status_box {
 }
 
 sub _drop {
-	my ($ib, $account, $folder) = @_;
+	my ($ib, $account, $folder, $bye) = @_;
+	my $row = {
+		account => $account,
+		folder  => $folder // '',
+	};
+	$bye = main::bye_suffix($bye);
+	$bye =~ s/\A:\s*// if defined $bye;
+	$row->{bye} = $bye if defined $bye && $bye ne '';
 	eval {
-		$ib->send(IMAPIDLE::IMSG_DROP, IMAPIDLE::json_encode({
-			account => $account,
-			folder  => $folder,
-		}));
+		$ib->send(IMAPIDLE::IMSG_DROP, IMAPIDLE::json_encode($row));
 	};
 	return;
 }
@@ -448,6 +495,7 @@ sub _until_tag {
 	my ($fh, $tag, $on) = @_;
 	while (1) {
 		my $line = _line($fh);
+		die "bye $line\n" if $line =~ /^\* BYE\b/i;
 		return if $line =~ /^\Q$tag\E OK\b/i;
 		if ($line =~ /^\Q$tag\E (NO|BAD)\b\s*(.*)$/i) {
 			my $kind = uc $1;
@@ -471,6 +519,7 @@ sub _until_plus {
 	my ($fh, $tag) = @_;
 	while (1) {
 		my $line = _line($fh);
+		die "bye $line\n" if $line =~ /^\* BYE\b/i;
 		return if $line =~ /^\+/;
 		if ($line =~ /^\Q$tag\E (NO|BAD)\b(?:\s+\[([A-Za-z][A-Za-z0-9-]*)\])?/i) {
 			my $kind = uc $1;

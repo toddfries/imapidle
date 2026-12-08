@@ -376,6 +376,62 @@ is($shown->{'schedule.ch.folder.INBOX.last'}, 2000, 'the control socket shows th
 like($shown->{'schedule.ch.folder.INBOX.last_clock'}, qr/^\d{8} \d{2}:\d{2}:\d{2}\.\d{6}\z/,
     'the last sync is a local clock');
 
+# A restart inside a folder's resync does not queue that folder again.
+# The default resync is 12h. Archive below is 1h.
+reset_schedule_for_test();
+my $named = tempdir('imapidle-named-XXXX', CLEANUP => 1, TMPDIR => 1);
+set_state_dir_for_test($named);
+reset_schedule_for_test();
+my ($nfh, $npath) = tempfile('imapidle-named-XXXX', SUFFIX => '.conf', TMPDIR => 1);
+print $nfh <<'EOF';
+[hot]
+type = account
+server = imap.example.com
+user = a@example.com
+pass = secret
+mbsync_channel = hot
+
+[watch]
+type = idle
+channel = hot
+folder0 = INBOX
+folder1 = Archive;5;3600
+
+EOF
+close $nfh;
+is(load_config($npath, 1), '', 'the startup-sync config loads');
+set_foreground_for_test(1);
+my $first = capture(sub { prime_named_folders(10000); });
+set_foreground_for_test(0);
+like($first, qr/hot\s+: startup sync INBOX Archive/, 'a folder with no saved run is synced');
+is_deeply([jobs(10000)], ['hot:Archive hot:INBOX wait=0'],
+    'startup queues both folders at once');
+ok(-f "$named/named-last", 'the run is recorded under the state directory');
+is(((stat("$named/named-last"))[2] // 0) & 0777, 0600, 'named-last is mode 0600');
+like(do { local $/; open my $fh, '<', "$named/named-last" or die $!; <$fh> },
+    qr/^hot\tArchive\t10000$/m, 'named-last records Archive');
+like(do { local $/; open my $fh, '<', "$named/named-last" or die $!; <$fh> },
+    qr/^hot\tINBOX\t10000$/m, 'named-last records INBOX');
+
+reset_schedule_for_test();
+_named_last_load();
+set_foreground_for_test(1);
+my $skip = capture(sub { prime_named_folders(11000); });
+set_foreground_for_test(0);
+like($skip, qr/hot\s+: startup sync skipped, last 1000s ago/,
+    'a restart inside resync does not sync');
+is_deeply([jobs(11000)], [], 'nothing is queued inside the window');
+
+reset_schedule_for_test();
+_named_last_load();
+set_foreground_for_test(1);
+my $mix = capture(sub { prime_named_folders(13600); });
+set_foreground_for_test(0);
+like($mix, qr/hot\s+: startup sync Archive\b/, 'only the folder past its resync is queued');
+like($mix, qr/startup sync kept 1 within resync/,
+    'the folder still inside resync is kept');
+is_deeply([jobs(13600)], ['hot:Archive wait=0'], 'INBOX stays out of that run');
+
 done_testing;
 
 package ExistsIMAP;

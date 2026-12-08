@@ -63,12 +63,25 @@ sub run {
 sub _loop {
 	my ($ib, $sock, $fh, $account) = @_;
 	my $sel = IO::Select->new($sock, $fh);
+	my $touch = time();
 	while (1) {
-		return if _shutdown($ib, $fh, $account);
+		my $step = _shutdown($ib, $fh, $account);
+		return if $step < 0;
+		$touch = time() if $step > 0;
 		if (_server_gone($fh, $ib, $account)) {
 			return;
 		}
-		my @ready = $sel->can_read(30);
+		my $slice = main::noop_wait($touch);
+		my @ready = $sel->can_read($slice);
+		if (time() - $touch >= 30) {
+			my $ok = eval { _noop($fh); 1 };
+			if (!$ok) {
+				_drop($ib, $account, IMAPIDLE::Idle::_bye_from($@));
+				return;
+			}
+			$touch = time();
+			next;
+		}
 		for my $ready (@ready) {
 			if (fileno($ready) == fileno($sock)) {
 				my $n = $ib->read_more;
@@ -93,39 +106,61 @@ sub _loop {
 	}
 }
 
-# Queued probes run to completion before the next wait. A shutdown
-# wins over a probe that has not started.
+# Queued probes and a folder list run before the next wait. A
+# shutdown wins over a command that has not started. Returns -1 to
+# exit, 1 when a command was sent, and 0 when the queue was empty.
 sub _shutdown {
 	my ($ib, $fh, $account) = @_;
 	my @msgs = $ib->queued;
 	for my $msg (@msgs) {
 		if ($msg->{type} == IMAPIDLE::IMSG_SHUTDOWN) {
 			_logout($fh) if $fh;
-			return 1;
+			return -1;
 		}
 	}
 	return 0 unless $fh;
-	for my $msg (@msgs) {
-		next unless $msg->{type} == IMAPIDLE::IMSG_PROBE;
-		my $row = IMAPIDLE::json_decode($msg->{data}) // {};
-		my $box = $row->{box} // '';
-		next if $box eq '';
-		my ($messages, $uidnext) = _status_box($fh, $box);
-		$ib->send(IMAPIDLE::IMSG_COUNT, IMAPIDLE::json_encode({
-			account  => $account,
-			box      => $box,
-			messages => $messages,
-			uidnext  => $uidnext,
-		}));
+	my $did = 0;
+	my $ok = eval {
+		for my $msg (@msgs) {
+			if ($msg->{type} == IMAPIDLE::IMSG_LIST) {
+				IMAPIDLE::Idle::_send_folders($ib, $fh, $account);
+				$did = 1;
+				next;
+			}
+			next unless $msg->{type} == IMAPIDLE::IMSG_PROBE;
+			my $row = IMAPIDLE::json_decode($msg->{data}) // {};
+			my $box = $row->{box} // '';
+			next if $box eq '';
+			my ($messages, $uidnext) = _status_box($fh, $box);
+			$ib->send(IMAPIDLE::IMSG_COUNT, IMAPIDLE::json_encode({
+				account  => $account,
+				box      => $box,
+				messages => $messages,
+				uidnext  => $uidnext,
+			}));
+			$did = 1;
+		}
+		1;
+	};
+	if (!$ok) {
+		_drop($ib, $account, IMAPIDLE::Idle::_bye_from($@));
+		return -1;
 	}
-	return 0;
+	return $did ? 1 : 0;
+}
+
+sub _noop {
+	my ($fh) = @_;
+	my $tag = IMAPIDLE::Idle::_cmd($fh, 'NOOP');
+	IMAPIDLE::Idle::_until_tag($fh, $tag);
+	return;
 }
 
 sub _server_gone {
 	my ($fh, $ib, $account) = @_;
 	while (defined(my $line = IMAPIDLE::Idle::_take($fh))) {
 		if ($line =~ /^\* BYE\b/i) {
-			_drop($ib, $account);
+			_drop($ib, $account, $line);
 			return 1;
 		}
 	}
@@ -157,12 +192,16 @@ sub _logout {
 }
 
 sub _drop {
-	my ($ib, $account) = @_;
+	my ($ib, $account, $bye) = @_;
+	my $row = {
+		account => $account,
+		mode    => 'status',
+	};
+	$bye = main::bye_suffix($bye);
+	$bye =~ s/\A:\s*// if defined $bye;
+	$row->{bye} = $bye if defined $bye && $bye ne '';
 	eval {
-		$ib->send(IMAPIDLE::IMSG_DROP, IMAPIDLE::json_encode({
-			account => $account,
-			mode    => 'status',
-		}));
+		$ib->send(IMAPIDLE::IMSG_DROP, IMAPIDLE::json_encode($row));
 	};
 	return;
 }

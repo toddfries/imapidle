@@ -302,6 +302,11 @@ sub _imap {
 				} elsif ($line =~ /^(\S+) STATUS\b/i) {
 					print $c "* STATUS INBOX (MESSAGES 1 UIDNEXT 5)\r\n";
 					print $c "$1 OK status\r\n";
+				} elsif ($line =~ /^(\S+) LIST\b/i) {
+					print $c "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n";
+					print $c "$1 OK list\r\n";
+				} elsif ($line =~ /^(\S+) NOOP\b/i) {
+					print $c "$1 OK noop\r\n";
 				} elsif ($line =~ /^(\S+) LOGOUT\b/i) {
 					print $c "* BYE\r\n";
 					print $c "$1 OK logout\r\n";

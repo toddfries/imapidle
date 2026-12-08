@@ -472,7 +472,11 @@ sub _finish {
 sub _dry_hub {
 	my ($up_fh, $config) = @_;
 	$SIG{TERM} = $SIG{INT} = $SIG{HUP} = $SIG{CHLD} = 'DEFAULT';
+	# A closed worker must come back as EPIPE. The signal would
+	# kill the hub before the write error can be handled.
+	$SIG{PIPE} = 'IGNORE';
 	IMAPIDLE::Imsg::set_title('imapidle: hub');
+	main::arm_local_list();
 	my $err = main::load_config($config);
 	if ($err) {
 		main::log_error($err);
@@ -496,6 +500,7 @@ sub _dry_hub {
 		my $now = time();
 		_dry_finish($now, \%jobs);
 		_dry_spawn($up, $now, \%jobs);
+		_ask_lists(\%jobs, $sel, \%fd_job);
 		_dry_start($now, \%jobs);
 		my @ready = main::service_wait($sel, _dry_wake($now, \%jobs));
 		if (!@ready && $! && $!{EINTR}) {
@@ -628,7 +633,7 @@ sub _dry_drain {
 	for my $id (keys %$jobs) {
 		my $ib = $jobs->{$id}{ib} or next;
 		for my $msg (_take($ib)) {
-			_dry_worker($jobs->{$id}, $msg, $jobs);
+			_dry_worker($jobs->{$id}, $msg, $jobs, $sel, $fd_job);
 		}
 	}
 	return 0;
@@ -662,18 +667,18 @@ sub _dry_parent {
 	$sel->add($fh);
 	$fd_job->{fileno($fh)} = $id;
 	$up->send(IMAPIDLE::IMSG_ACK, $id);
-	_dry_login($job);
+	_dry_login($job, $sel, $fd_job);
 	return 0;
 }
 
 sub _dry_login {
-	my ($job) = @_;
+	my ($job, $sel, $fd_job) = @_;
 	my $secret = main::account_pass($job->{account});
 	if (!defined $secret || $secret eq '') {
-		eval { $job->{ib}->send(IMAPIDLE::IMSG_SHUTDOWN, '') };
+		_send_worker($job, IMAPIDLE::IMSG_SHUTDOWN, '', $sel, $fd_job);
 		return;
 	}
-	$job->{ib}->send(IMAPIDLE::IMSG_LOGIN, IMAPIDLE::json_encode({
+	my $payload = IMAPIDLE::json_encode({
 		id      => $job->{id},
 		account => $job->{account},
 		folder  => $job->{folder},
@@ -685,17 +690,23 @@ sub _dry_login {
 		user    => $job->{user},
 		secret  => $secret,
 		auth    => $job->{auth},
-	}));
+	});
 	undef $secret;
+	_send_worker($job, IMAPIDLE::IMSG_LOGIN, $payload, $sel, $fd_job);
 	return;
 }
 
 sub _dry_worker {
-	my ($job, $msg, $jobs) = @_;
+	my ($job, $msg, $jobs, $sel, $fd_job) = @_;
 	my $row = IMAPIDLE::json_decode($msg->{data}) // {};
 	if ($msg->{type} == IMAPIDLE::IMSG_READY) {
 		$job->{armed} = 1;
-		$job->{backoff} = 2;
+		# Leave backoff alone. A session that dies immediately
+		# must keep the longer wait. _dry_gone starts over at 2s
+		# only after the session has stayed up.
+		$job->{since} = time();
+		delete $job->{bye};
+		$job->{list_flight} = 0;
 		if (($job->{kind} // '') eq 'account') {
 			my $n = @{ $job->{boxes} // [] };
 			my $word = $n == 1 ? 'mailbox' : 'mailboxes';
@@ -705,42 +716,41 @@ sub _dry_worker {
 				main::imsg_folder_up($job->{account}, '', 1);
 			} else {
 				for my $box (@{ $job->{boxes} // [] }) {
-					$job->{ib}->send(IMAPIDLE::IMSG_PROBE,
-					    IMAPIDLE::json_encode({ box => $box }));
+					last unless _send_worker($job,
+					    IMAPIDLE::IMSG_PROBE,
+					    IMAPIDLE::json_encode({ box => $box }),
+					    $sel, $fd_job);
 				}
 			}
 		} else {
 			$job->{total} = ($row->{total} // 0) + 0;
 			$job->{uidnext} = ($row->{uidnext} // 0) + 0;
+			$job->{watch} = { messages => $job->{total} };
 			$job->{startup} = 1;
 			main::imsg_folder_up($job->{account}, $job->{folder}, 1)
 			    if $REAL;
 		}
 		# A login that finished after the cap was learned can be the
 		# one that fills the server. Close the extra folder here too.
-		_shed_login($jobs, $job, main::imsg_conn_limit_until($job->{account}))
+		_shed_login($jobs, $job,
+		    main::imsg_conn_limit_until($job->{account}), $sel, $fd_job)
 		    if $REAL;
-	} elsif ($msg->{type} == IMAPIDLE::IMSG_DROP && $row->{dns}) {
-		main::dns_invalidate($job->{host} // '');
-	} elsif ($REAL && $msg->{type} == IMAPIDLE::IMSG_DROP && $row->{limit}) {
-		my $open = _armed_on_login($jobs, $job->{account}, $job);
-		my $pending = _pending_on_login($jobs, $job->{account}, $job);
-		my $probe = main::note_imsg_conn_limit(
-		    $job->{account}, $row->{detail} // '', $open, $pending);
-		$job->{restart_at} = $probe if $probe && $probe > time();
-		_shed_login($jobs, $job, $probe);
-	} elsif ($msg->{type} == IMAPIDLE::IMSG_MAIL) {
-		my $n = ($row->{total} // 0) + 0;
-		if ($REAL) {
-			main::note_mail_event(
-			    $job->{channel}, $job->{folder},
-			    $job->{debounce} // 0,
-			    $job->{wait} // 0,
-			) if $n > ($job->{total} // 0);
-		} else {
-			$job->{pending} = 1 if !defined $job->{total} || $n > $job->{total};
+	} elsif ($msg->{type} == IMAPIDLE::IMSG_DROP) {
+		$job->{bye} = $row->{bye} if defined $row->{bye} && $row->{bye} ne '';
+		if ($row->{dns}) {
+			main::dns_invalidate($job->{host} // '');
+		} elsif ($REAL && $row->{limit}) {
+			my $open = _armed_on_login($jobs, $job->{account}, $job);
+			my $pending = _pending_on_login($jobs, $job->{account}, $job);
+			my $probe = main::note_imsg_conn_limit(
+			    $job->{account}, $row->{detail} // '', $open, $pending);
+			$job->{restart_at} = $probe if $probe && $probe > time();
+			_shed_login($jobs, $job, $probe, $sel, $fd_job);
 		}
-		$job->{total} = $n;
+	} elsif ($msg->{type} == IMAPIDLE::IMSG_MAIL) {
+		_note_worker_mail($job, $row);
+	} elsif ($msg->{type} == IMAPIDLE::IMSG_FOLDERS) {
+		_note_worker_folders($job, $row);
 	} elsif ($msg->{type} == IMAPIDLE::IMSG_COUNT) {
 		if ($REAL) {
 			_live_count($job, $row);
@@ -748,6 +758,57 @@ sub _dry_worker {
 			_dry_count($job, $row, $jobs);
 		}
 	}
+	return;
+}
+
+# The worker reports the line. This process keeps the total and the
+# hyperdelete flag, and schedules when the line is new mail or a
+# removal the account asked to follow.
+sub _note_worker_mail {
+	my ($job, $row) = @_;
+	my $line = $row->{line} // '';
+	if ($line eq '') {
+		my $n = ($row->{total} // 0) + 0;
+		my $sync = !defined $job->{total} || $n > $job->{total};
+		$job->{total} = $n;
+		_schedule_mail($job) if $sync;
+		return;
+	}
+	my $acc = main::loaded_account($job->{account} // '');
+	my $hyper = $acc && $acc->{hyperdelete} ? 1 : 0;
+	_schedule_mail($job) if main::imsg_mail_line($job, $line, $hyper);
+	return;
+}
+
+sub _schedule_mail {
+	my ($job) = @_;
+	if ($REAL) {
+		main::note_mail_event(
+		    $job->{channel}, $job->{folder},
+		    $job->{debounce} // 0,
+		    $job->{wait} // 0,
+		);
+		return;
+	}
+	$job->{pending} = 1;
+	return;
+}
+
+sub _note_worker_folders {
+	my ($job, $row) = @_;
+	$job->{list_flight} = 0;
+	my $channel = $job->{channel} // '';
+	return if $channel eq '';
+	my $acc = main::loaded_account($job->{account} // '');
+	my $hot = $acc ? main::_hot_folder_map($acc) : {};
+	my $ok = $row->{ok} ? 1 : 0;
+	if (!$ok) {
+		my $err = $row->{error} // 'list failed';
+		$err =~ s/\s+/ /g;
+		main::log_warn(main::_log_name($channel) . ": LIST $err");
+	}
+	my $names = $ok ? [ main::folder_names_from_list($row->{names}) ] : undef;
+	main::apply_folder_list($channel, $names, $hot, $ok, time());
 	return;
 }
 
@@ -787,6 +848,11 @@ sub _dry_read {
 	my $n = $ib->read_more;
 	if (!defined $n || $n < 0) {
 		return 0 if $!{EINTR};
+		# The parent pipe is the hub's own life. A worker fd is not.
+		if (defined $id) {
+			_dry_gone($jobs->{$id}, $sel, $fd_job, time());
+			return 0;
+		}
 		die "imsgbuf_read: $!\n";
 	}
 	if ($n == 0) {
@@ -796,20 +862,34 @@ sub _dry_read {
 	return 0;
 }
 
+# A closed worker is that worker's problem. The hub keeps running.
+sub _send_worker {
+	my ($job, $type, $payload, $sel, $fd_job) = @_;
+	return 0 unless $job && $job->{ib};
+	my $ok = eval {
+		$job->{ib}->send($type, defined $payload ? $payload : '');
+		1;
+	};
+	return 1 if $ok;
+	_dry_gone($job, $sel, $fd_job, time());
+	return 0;
+}
+
 sub _dry_gone {
 	my ($job, $sel, $fd_job, $now) = @_;
 	return unless $job;
 	if ($job->{fh}) {
 		my $fd = fileno($job->{fh});
-		$sel->remove($job->{fh});
-		delete $fd_job->{$fd} if defined $fd;
-		# Drop the imsg first so each owner closes its own fd.
-		$job->{ib} = undef;
-		$job->{fh} = undef;
+		$sel->remove($job->{fh}) if $sel;
+		delete $fd_job->{$fd} if $fd_job && defined $fd;
 	}
+	# Drop the imsg first so each owner closes its own fd.
+	$job->{ib} = undef;
+	$job->{fh} = undef;
 	$job->{up} = 0;
 	$job->{armed} = 0;
 	$job->{limit_hold} = 0;
+	$job->{list_flight} = 0;
 	if ($REAL) {
 		if (($job->{kind} // '') eq 'account') {
 			main::imsg_folder_up($job->{account}, '', 0);
@@ -818,6 +898,12 @@ sub _dry_gone {
 		}
 		_drop_flight($job->{channel});
 	}
+	# 30s up means the next wait is 2s. A shorter session keeps
+	# the wait it already has, which doubles up to 30s.
+	if (defined $job->{since} && ($now - $job->{since}) >= 30) {
+		$job->{backoff} = 2;
+	}
+	delete $job->{since};
 	my $wait = $job->{backoff} || 2;
 	my $soon = $now + $wait;
 	# A connection-limit refusal already picked a later probe.
@@ -828,12 +914,14 @@ sub _dry_gone {
 	$wait = 30 if $wait > 30;
 	$job->{backoff} = $wait;
 	my $who = main::_log_name($job->{channel});
+	my $why = main::bye_suffix($job->{bye});
+	delete $job->{bye};
 	if (($job->{kind} // '') eq 'account') {
-		main::log_warn("$who: pulse speaker dropped, retry in "
+		main::log_warn("$who: pulse speaker dropped$why, retry in "
 		    . int($job->{restart_at} - $now) . 's');
 		return;
 	}
-	main::log_warn("$who: idle $job->{folder} dropped, retry in "
+	main::log_warn("$who: idle $job->{folder} dropped$why, retry in "
 	    . int($job->{restart_at} - $now) . 's');
 	return;
 }
@@ -1084,7 +1172,7 @@ sub _armed_on_login {
 # The largest debounce leaves first. A pulse speaker stays while an
 # idle folder can go. A worker already told to leave is not asked again.
 sub _shed_login {
-	my ($jobs, $job, $probe) = @_;
+	my ($jobs, $job, $probe, $sel, $fd_job) = @_;
 	return unless $job && $job->{account};
 	my $cap = main::imsg_conn_limit_cap($job->{account});
 	return if !$cap || $cap < 1;
@@ -1116,7 +1204,7 @@ sub _shed_login {
 			main::log_warn("$who: idle $drop->{folder} paused for the "
 			    . 'connection limit');
 		}
-		eval { $drop->{ib}->send(IMAPIDLE::IMSG_SHUTDOWN, '') }
+		_send_worker($drop, IMAPIDLE::IMSG_SHUTDOWN, '', $sel, $fd_job)
 		    if $drop->{ib};
 	}
 	return;
@@ -1140,11 +1228,11 @@ sub _armed_imap {
 	return $n;
 }
 
-# One worker per channel answers STATUS. A pulse speaker wins over an
-# IDLE folder. At most 40 are in flight, which is the probe batch.
-sub _live_probes {
+# Pulse speaker when one is up, otherwise one idle worker. LIST and
+# STATUS for a channel share that process. At most 40 STATUS probes
+# are in flight for one channel.
+sub _channel_prober {
 	my ($jobs) = @_;
-	my $now = time();
 	my %prober;
 	for my $id (sort keys %$jobs) {
 		my $job = $jobs->{$id};
@@ -1158,8 +1246,30 @@ sub _live_probes {
 			$prober{$ch} = $job;
 		}
 	}
-	for my $ch (sort keys %prober) {
-		my $job = $prober{$ch};
+	return \%prober;
+}
+
+sub _ask_lists {
+	my ($jobs, $sel, $fd_job) = @_;
+	my $now = time();
+	my $prober = _channel_prober($jobs);
+	for my $ch (sort keys %$prober) {
+		next unless main::list_is_due($ch, $now);
+		my $job = $prober->{$ch};
+		next if $job->{list_flight};
+		next unless _send_worker($job, IMAPIDLE::IMSG_LIST, '',
+		    $sel, $fd_job);
+		$job->{list_flight} = 1;
+	}
+	return;
+}
+
+sub _live_probes {
+	my ($jobs, $sel, $fd_job) = @_;
+	my $now = time();
+	my $prober = _channel_prober($jobs);
+	for my $ch (sort keys %$prober) {
+		my $job = $prober->{$ch};
 		my $n = 0;
 		for my $id (keys %FLIGHT) {
 			my ($fch) = split /\0/, $id, 2;
@@ -1172,8 +1282,9 @@ sub _live_probes {
 			next if $FLIGHT{$id};
 			my (undef, $box) = split /\0/, $id, 2;
 			next if !defined $box || $box eq '';
-			$job->{ib}->send(IMAPIDLE::IMSG_PROBE,
-			    IMAPIDLE::json_encode({ box => $box }));
+			last unless _send_worker($job, IMAPIDLE::IMSG_PROBE,
+			    IMAPIDLE::json_encode({ box => $box }),
+			    $sel, $fd_job);
 			$FLIGHT{$id} = 1;
 			$room--;
 		}
@@ -1205,6 +1316,7 @@ sub _live_hub {
 	$SIG{PIPE} = 'IGNORE';
 	$SIG{HUP} = \&main::request_reload;
 	IMAPIDLE::Imsg::set_title('imapidle: hub');
+	main::arm_local_list();
 	main::set_imsg_sched(1);
 	my $err = main::load_config($config);
 	if ($err) {
@@ -1245,7 +1357,8 @@ sub _live_hub {
 		}
 		if (!$phase) {
 			main::pump_schedule();
-			_live_probes(\%jobs);
+			_live_probes(\%jobs, $sel, \%fd_job);
+			_ask_lists(\%jobs, $sel, \%fd_job);
 		}
 		my $now = time();
 		my $wait = main::loop_timeout();
@@ -1259,6 +1372,9 @@ sub _live_hub {
 		if (!@ready && $! && $!{EINTR}) {
 			next;
 		}
+		# The pause file can appear during the wait. Arm it before
+		# a worker's mail is queued.
+		main::_pause_gate(time());
 		for my $fh (@ready) {
 			if (main::service_ready($fh)) {
 				next;
