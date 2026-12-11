@@ -14,7 +14,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: December 1 2026 $
+.Dd $Mdocdate: December 11 2026 $
 .Dt IMAPIDLE 1
 .Os
 .Sh NAME
@@ -563,6 +563,22 @@ error is only the warning, and the mailbox is not removed.
 The IMAP loop does not wait for
 .Sy mbsync
 to finish.
+.Pp
+.Va backup
+in the global section stays off unless it is
+.Cm 1 .
+A mailbox with a new or changed message file is flagged.
+Twenty-four hours later that mailbox is archived, and only
+one archive runs at a time.
+The mailbox is left out of
+.Sy mbsync
+while its archive runs.
+Other mailboxes on the channel keep syncing.
+An empty mailbox, or one whose directory has gone, keeps
+its finished archive for seven days.
+That file is then removed.
+See
+.Sy imapidle.conf(5) .
 .Pp
 .Va connections
 in

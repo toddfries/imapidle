@@ -14,7 +14,7 @@
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .\"
-.Dd $Mdocdate: December 1 2026 $
+.Dd $Mdocdate: December 11 2026 $
 .Dt IMAPIDLE.CONF 5
 .Os
 .Sh NAME
@@ -877,6 +877,76 @@ The command text is not written to the log.
 does not suppress this command.
 An example is
 .Cm notmuch new .
+.It Va backup
+.Cm 0
+or
+.Cm 1 .
+The default is
+.Cm 0 ,
+which flags nothing and writes nothing.
+.Cm 1
+archives each local mailbox that has a regular file in
+.Pa cur ,
+.Pa new ,
+or
+.Pa tmp
+newer than its finished archive, and a mailbox whose
+archive is missing.
+.Pa .mbsyncstate
+and the other sync files are not mail and do not flag it.
+The directories are checked about every ten minutes.
+The flag time is the first time that mailbox was noticed
+dirty since the last finished archive.
+A later message does not move that time.
+Twenty-four hours after the flag, the mailbox is appended
+to a queue that runs one archive at a time.
+The archive is
+.Sy tar cXf
+piped to
+.Sy xz Fl 9e
+piped to
+.Sy gpg Fl e Fl r Ar todd@fries.net Fl z Ar 0 .
+The name is the mailbox path relative to the home
+directory, with slashes replaced by dots, then
+.Pa .tar.xz.gpg .
+.Pa Mail/acct/INBOX
+becomes
+.Pa Mail.acct.INBOX.tar.xz.gpg .
+The same name with a leading dot is still being written.
+It is renamed onto the finished archive only after
+.Sy gpg
+exits 0.
+A failure removes the dot file, leaves the finished
+archive, keeps the flag, and puts the mailbox at the tail
+of the queue.
+That mailbox is not started again in the same wake.
+While the archive runs, that mailbox is left out of
+.Sy mbsync .
+Other mailboxes on the channel still sync.
+If the mailbox is already inside a running
+.Sy mbsync ,
+the archive waits until that process exits.
+A pause file or
+.Cm pause=1
+starts no archive.
+A mailbox with no message files, or whose directory has
+gone, is noted in
+.Pa ~/.local/imapidle/backup-state .
+If it is still empty or absent seven days later, the
+finished archive is removed.
+A leading-dot file is left in place.
+A mailbox that still has mail is kept, including one that
+is no longer watched.
+The offsite copy is not deleted.
+Any value other than
+.Cm 0
+or
+.Cm 1
+rejects the file.
+.It Va backup_dir
+Directory of the finished archives.
+The default is
+.Pa ~/.cache/backups.mail .
 .El
 .Pp
 Every three finished syncs of one mailbox replace its interval.
@@ -1169,6 +1239,7 @@ connections = 2
 tunnel = no
 tunnel_timeout = 3600
 state_keep = (?:^|/)(?:draft|sent)[^/]*$
+backup = 0
 .Ed
 .Sh SEE ALSO
 .Xr syslog 3 ,

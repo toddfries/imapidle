@@ -22,7 +22,7 @@ use Cwd qw(abs_path);
 use Errno qw(EINPROGRESS EWOULDBLOCK EINTR EPIPE EAGAIN ECHILD);
 use Socket qw(SHUT_WR SOCK_STREAM);
 use Fcntl;
-use File::Basename qw(dirname);
+use File::Basename qw(dirname basename);
 use File::Path qw(make_path remove_tree);
 use Getopt::Std;
 use IO::Select;
@@ -1114,6 +1114,10 @@ sub _blank_track {
         # Case-insensitive. A final component that starts with draft
         # or sent is not removed when the sync state cannot be used.
         state_keep     => '(?:^|/)(?:draft|sent)[^/]*$',
+        # 0 writes nothing. The directory is filled in when the key
+        # is omitted, so a running config can still name another path.
+        backup         => 0,
+        backup_dir     => '',
     };
 }
 
@@ -1260,6 +1264,25 @@ sub _parse_track_section {
             $cfg->{state_keep} = $pat;
         }
     }
+    if (exists $row->{backup}) {
+        my $v = $row->{backup};
+        $v =~ s/^\s+|\s+$//g if defined $v;
+        if (!defined $v || $v !~ /^[01]\z/) {
+            $bad->('bad backup');
+        } else {
+            $cfg->{backup} = $v + 0;
+        }
+    }
+    if (exists $row->{backup_dir} && defined $row->{backup_dir}
+        && $row->{backup_dir} =~ /\S/) {
+        my $p = $row->{backup_dir};
+        $p =~ s/^\s+|\s+$//g;
+        if ($p eq '' || $p =~ /[\0\r\n]/) {
+            $bad->('bad backup_dir');
+        } else {
+            $cfg->{backup_dir} = $p;
+        }
+    }
     return $cfg;
 }
 
@@ -1277,8 +1300,14 @@ sub install_track {
         if ($now && ($old->{tunnel_timeout} // 0) != ($new->{tunnel_timeout} // 0)) {
             log_info('tunnel: timeout ' . $new->{tunnel_timeout});
         }
+        my $was_b = $old->{backup} ? 1 : 0;
+        my $now_b = $new->{backup} ? 1 : 0;
+        log_info('backup: on')  if $now_b && !$was_b;
+        log_info('backup: off') if $was_b && !$now_b;
     } elsif (!$quiet && $new->{tunnel}) {
         log_info('tunnel: on, timeout ' . ($new->{tunnel_timeout} // 3600));
+    } elsif (!$quiet && $new->{backup}) {
+        log_info('backup: on');
     }
     $track_cfg = { %$new };
 }
@@ -6171,11 +6200,17 @@ sub reap_children {
             # No child of this process. Entries left in the hash were
             # reparented to init, usually because they were forked by the
             # starter before daemonize. They will never be ours to reap.
-            _drop_orphaned_children() if $!{ECHILD};
+            if ($!{ECHILD}) {
+                _drop_orphaned_children();
+                _backup_drop_orphans();
+            }
             last;
         }
         last if $pid == 0;
         my $status = unpack('i', $statb);
+        if (_backup_reaped($pid, $status)) {
+            next;
+        }
         if (my $hook = delete $hook_children{$pid}) {
             _finish_hook($pid, $hook, $status);
             next;
@@ -6495,24 +6530,661 @@ sub take_due_batches {
             $batch{$channel}{deadline} = $now + $hold;
             next;
         }
+        # The mailbox being archived stays out of this argv. The rest
+        # of the channel still runs, and that one box stays queued.
+        my @run = grep { !_backup_holds($channel, $_) } @folders;
+        next unless @run;
         last if defined $limit && @jobs >= $limit;
         my $wait = 0;
-        for my $folder (@folders) {
+        for my $folder (@run) {
             my $id = _box_id($channel, $folder);
             my $w  = $box_wait{$id} // 0;
             $wait = $w if $w > $wait;
             $box_last_run{$id} = $now;
             $box_pending{$id}  = 0;
+            delete $batch{$channel}{boxes}{$folder};
         }
-        delete $batch{$channel};
+        delete $batch{$channel}
+            unless keys %{ $batch{$channel}{boxes} // {} };
         $named_ran = 1;
         push @jobs, {
-            args => [ map { "$channel:$_" } @folders ],
+            args => [ map { "$channel:$_" } @run ],
             wait => $wait,
         };
     }
     _named_last_save() if $named_ran;
     return @jobs;
+}
+
+# One mailbox archive at a time. A newer message file flags the
+# mailbox. Twenty-four hours after that first flag it joins the
+# queue. Later mail does not move the flag. The pipeline matches
+# quickbackup: tar | xz -9e | gpg. A leading-dot name is in progress.
+my $BACKUP_STATE_FILE;
+my $BACKUP_LOOK_EVERY = 600;
+my $BACKUP_WAIT       = 86400;
+my $BACKUP_GONE       = 7 * 86400;
+my $backup_look_at    = 0;
+my $BACKUP_HOOK;
+my %backup_flag;
+my %backup_gone;
+my %backup_seen;
+my @backup_queue;
+my %backup_queued;
+my %backup_children;
+my $backup_running_id;
+my $backup_wake = 0;
+my %backup_failed_wake;
+my $backup_last_cmd    = '';
+my $backup_state_dirty = 0;
+
+sub _backup_on {
+    return $track_cfg && $track_cfg->{backup} ? 1 : 0;
+}
+
+sub _backup_dir {
+    my $set = $track_cfg->{backup_dir} // '';
+    $set = _expand_home($set) if $set ne '';
+    if ($set eq '') {
+        my $home = $ENV{HOME} // '';
+        return '' if $home eq '';
+        return "$home/.cache/backups.mail";
+    }
+    $set =~ s{/+\z}{};
+    return $set;
+}
+
+sub _backup_reset {
+    %backup_flag        = ();
+    %backup_gone        = ();
+    %backup_seen        = ();
+    @backup_queue       = ();
+    %backup_queued      = ();
+    %backup_children    = ();
+    undef $backup_running_id;
+    %backup_failed_wake = ();
+    $backup_look_at     = 0;
+    $backup_last_cmd    = '';
+    $backup_wake        = 0;
+    $backup_state_dirty = 0;
+}
+
+sub _backup_wake { $backup_wake++; }
+
+sub _backup_skipped {
+    my ($id) = @_;
+    return defined $id && ($backup_failed_wake{$id} // -1) == $backup_wake;
+}
+
+sub _backup_holds {
+    my ($channel, $folder) = @_;
+    return 0 if !defined $backup_running_id;
+    return 0 if !defined $channel || !defined $folder;
+    return _box_id($channel, $folder) eq $backup_running_id;
+}
+
+# True when every folder still in this batch is the one being archived.
+sub _backup_batch_blocked {
+    my ($channel) = @_;
+    return 0 if !defined $backup_running_id;
+    my $boxes = $batch{$channel}{boxes};
+    return 0 unless ref $boxes eq 'HASH' && keys %$boxes;
+    for my $folder (keys %$boxes) {
+        return 0 if !_backup_holds($channel, $folder);
+    }
+    return 1;
+}
+
+sub _box_in_mbsync {
+    my ($channel, $folder) = @_;
+    return 0 if !defined $channel || $channel eq '' || !defined $folder;
+    for my $pid (keys %children) {
+        for my $arg (_child_args($children{$pid})) {
+            next unless defined $arg && $arg ne '';
+            return 1 if $arg eq $channel;
+            my ($ch, $box) = split /:/, $arg, 2;
+            next unless defined $ch && $ch eq $channel;
+            return 1 if defined $box && $box eq $folder;
+        }
+    }
+    return 0;
+}
+
+sub _sh_quote {
+    my ($s) = @_;
+    $s = '' if !defined $s;
+    $s =~ s/'/'\\''/g;
+    return "'$s'";
+}
+
+# Home-relative when the maildir lives under $HOME, so the archive
+# name matches the objects quickbackup already stored.
+sub _backup_rel_path {
+    my ($dir) = @_;
+    return '' if !defined $dir || $dir eq '';
+    my $home = $ENV{HOME} // '';
+    if ($home ne '' && index($dir, "$home/") == 0) {
+        return substr($dir, length($home) + 1);
+    }
+    my $abs = $dir;
+    $abs =~ s{\A/}{};
+    return $abs;
+}
+
+sub _backup_archive_base {
+    my ($dir) = @_;
+    my $rel = _backup_rel_path($dir);
+    return '' if $rel eq '';
+    $rel =~ s{/+\z}{};
+    $rel =~ s{/}{.}g;
+    return '' if $rel eq '' || $rel =~ /^\./;
+    return "$rel.tar.xz.gpg";
+}
+
+sub _backup_finished_path {
+    my ($dir) = @_;
+    my $base = _backup_archive_base($dir);
+    return '' if $base eq '';
+    my $root = _backup_dir();
+    return '' if $root eq '';
+    return "$root/$base";
+}
+
+sub _backup_pipeline {
+    my ($dir) = @_;
+    my $rel = _backup_rel_path($dir);
+    return '' if $rel eq '';
+    my $cwd = '/';
+    my $home = $ENV{HOME} // '';
+    $cwd = $home if $home ne '' && index($dir, "$home/") == 0;
+    my $cmd = 'set -o pipefail; tar cXf - ' . _sh_quote($rel)
+        . ' | xz -9e | gpg -e -r ' . _sh_quote('todd@fries.net') . ' -z 0';
+    return ($cwd, $cmd);
+}
+
+# ($nonempty, $dirty). Only regular files in cur, new, and tmp count.
+# Sync state lives beside those directories and is ignored.
+sub _backup_mail_state {
+    my ($dir, $archive_mtime) = @_;
+    return (0, 0) if !defined $dir || $dir eq '' || -l $dir || !-d $dir;
+    my $nonempty = 0;
+    my $dirty    = 0;
+    my $missing  = !defined $archive_mtime;
+    for my $sub (qw(cur new tmp)) {
+        my $path = "$dir/$sub";
+        next if -l $path || !-d $path;
+        opendir my $dh, $path or next;
+        while (my $ent = readdir $dh) {
+            next if $ent eq '.' || $ent eq '..';
+            my $full = "$path/$ent";
+            next if -l $full || !-f $full;
+            $nonempty = 1;
+            if ($missing) {
+                $dirty = 1;
+                last;
+            }
+            my $mt = (stat($full))[9];
+            if (defined $mt && $mt > $archive_mtime) {
+                $dirty = 1;
+                last;
+            }
+        }
+        closedir $dh;
+        last if $dirty;
+    }
+    return ($nonempty, $dirty);
+}
+
+sub _backup_archive_mtime {
+    my ($path) = @_;
+    return if !defined $path || $path eq '' || -l $path || !-f $path;
+    return (stat($path))[9];
+}
+
+sub _backup_channels {
+    my %ch;
+    for my $name (sort keys %accounts) {
+        my $acc = $accounts{$name} or next;
+        my $channel = $acc->{mbsync_channel} // '';
+        next if $channel eq '';
+        $ch{$channel} = 1;
+    }
+    return sort keys %ch;
+}
+
+sub _backup_save {
+    $backup_state_dirty = 0;
+    return if $DRY_RUN;
+    return unless defined $BACKUP_STATE_FILE && $BACKUP_STATE_FILE ne '';
+    my $dir = dirname($BACKUP_STATE_FILE);
+    make_path($dir, { mode => 0700 }) if $dir ne '' && $dir ne '.';
+    my $old = umask 077;
+    open my $fh, '>', $BACKUP_STATE_FILE or do {
+        umask $old;
+        log_error("Cannot write $BACKUP_STATE_FILE: $!");
+        return;
+    };
+    print $fh "# kind\tchannel\tbox\twhen\textra\n";
+    for my $id (sort keys %backup_flag) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch ne '' && defined $box && $box ne '';
+        my $when = $backup_flag{$id};
+        next unless defined $when && $when > 0;
+        print $fh 'flag', "\t", $ch, "\t", _encode_box($box), "\t",
+            _stat_num($when), "\n";
+    }
+    for my $id (sort keys %backup_gone) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch ne '' && defined $box && $box ne '';
+        my $row = $backup_gone{$id} or next;
+        print $fh 'gone', "\t", $ch, "\t", _encode_box($box), "\t",
+            _stat_num($row->{since} // 0), "\t",
+            _encode_box($row->{archive} // ''), "\n";
+    }
+    for my $id (sort keys %backup_seen) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        next unless defined $ch && $ch ne '' && defined $box && $box ne '';
+        my $path = $backup_seen{$id} // '';
+        next if $path eq '';
+        print $fh 'seen', "\t", $ch, "\t", _encode_box($box), "\t",
+            _encode_box($path), "\n";
+    }
+    close $fh;
+    umask $old;
+    _state_mark($BACKUP_STATE_FILE);
+}
+
+sub _backup_load {
+    %backup_flag = ();
+    %backup_gone = ();
+    %backup_seen = ();
+    return unless defined $BACKUP_STATE_FILE && -f $BACKUP_STATE_FILE;
+    open my $fh, '<', $BACKUP_STATE_FILE or return;
+    while (<$fh>) {
+        chomp;
+        next if /^\s*#/ || /^\s*$/;
+        my ($kind, $ch, $box, $when, $extra) = split /\t/, $_, 5;
+        next unless defined $kind && defined $ch && $ch ne '' && $ch !~ /[\s:]/;
+        next unless defined $box && $box ne '';
+        my $id = _box_id($ch, _decode_box($box));
+        if ($kind eq 'flag') {
+            next unless defined $when && $when =~ /^[\d.]+$/;
+            $backup_flag{$id} = $when + 0;
+        } elsif ($kind eq 'gone') {
+            next unless defined $when && $when =~ /^[\d.]+$/;
+            $backup_gone{$id} = {
+                since   => $when + 0,
+                archive => defined $extra ? _decode_box($extra) : '',
+            };
+        } elsif ($kind eq 'seen') {
+            next unless defined $when && $when ne '';
+            $backup_seen{$id} = _decode_box($when);
+        }
+    }
+    close $fh;
+    _state_mark($BACKUP_STATE_FILE);
+}
+
+sub _backup_enqueue_id {
+    my ($id) = @_;
+    return if !defined $id || $id eq '';
+    return if $backup_queued{$id};
+    return if defined $backup_running_id && $id eq $backup_running_id;
+    $backup_queued{$id} = 1;
+    push @backup_queue, $id;
+}
+
+sub _backup_enqueue_tail {
+    my ($id) = @_;
+    return if !defined $id || $id eq '';
+    @backup_queue = grep { $_ ne $id } @backup_queue;
+    $backup_queued{$id} = 1;
+    push @backup_queue, $id;
+}
+
+sub _backup_enqueue_due {
+    my ($now) = @_;
+    my @due;
+    for my $id (keys %backup_flag) {
+        next if $backup_queued{$id};
+        next if defined $backup_running_id && $id eq $backup_running_id;
+        my $at = $backup_flag{$id} // 0;
+        next if $now < $at + $BACKUP_WAIT;
+        push @due, $id;
+    }
+    @due = sort {
+        ($backup_flag{$a} // 0) <=> ($backup_flag{$b} // 0) || $a cmp $b
+    } @due;
+    _backup_enqueue_id($_) for @due;
+}
+
+sub _backup_drop_queue {
+    my ($id) = @_;
+    return unless defined $id && $backup_queued{$id};
+    @backup_queue = grep { $_ ne $id } @backup_queue;
+    delete $backup_queued{$id};
+}
+
+sub _backup_mark_gone {
+    my ($id, $now, $archive) = @_;
+    return if !defined $id || $id eq '';
+    if (defined $backup_running_id && $id eq $backup_running_id) {
+        return;
+    }
+    if (defined $backup_flag{$id}) {
+        delete $backup_flag{$id};
+        $backup_state_dirty = 1;
+    }
+    _backup_drop_queue($id);
+    return if $backup_gone{$id};
+    $backup_gone{$id} = {
+        since   => $now,
+        archive => $archive // '',
+    };
+    $backup_state_dirty = 1;
+}
+
+sub _backup_consider {
+    my ($id, $dir, $now) = @_;
+    if (($backup_seen{$id} // '') ne $dir) {
+        $backup_seen{$id} = $dir;
+        $backup_state_dirty = 1;
+    }
+    my $out = _backup_finished_path($dir);
+    my ($nonempty, $dirty) = _backup_mail_state($dir, _backup_archive_mtime($out));
+    if (!$nonempty) {
+        _backup_mark_gone($id, $now, $out);
+        return;
+    }
+    if ($backup_gone{$id}) {
+        delete $backup_gone{$id};
+        $backup_state_dirty = 1;
+    }
+    if ($dirty) {
+        if (!defined $backup_flag{$id}) {
+            $backup_flag{$id} = $now;
+            $backup_state_dirty = 1;
+        }
+        return;
+    }
+    return if defined $backup_running_id && $id eq $backup_running_id;
+    if (defined $backup_flag{$id}) {
+        delete $backup_flag{$id};
+        $backup_state_dirty = 1;
+    }
+    _backup_drop_queue($id);
+}
+
+sub _backup_scan {
+    my ($now) = @_;
+    $now //= time();
+    $backup_look_at = $now;
+    my $rc = _read_mbsyncrc_text();
+    return if $rc eq '';
+    my %visited;
+    my %resolved;
+    for my $channel (_backup_channels()) {
+        my $store = _near_maildir($rc, $channel) or next;
+        $resolved{$channel} = 1;
+        for my $box (local_mailbox_names($store)) {
+            my $dir = _box_dir($store, $box);
+            next if $dir eq '' || !_is_maildir($dir);
+            my $id = _box_id($channel, $box);
+            $visited{$id} = 1;
+            _backup_consider($id, $dir, $now);
+        }
+    }
+    for my $id (keys %backup_seen) {
+        next if $visited{$id};
+        my ($ch) = split /\0/, $id, 2;
+        next unless $resolved{$ch};
+        my $dir = $backup_seen{$id} // '';
+        my $out = $dir ne '' ? _backup_finished_path($dir) : ($backup_gone{$id}{archive} // '');
+        _backup_mark_gone($id, $now, $out);
+    }
+}
+
+sub _backup_unlink_finished {
+    my ($path) = @_;
+    return 0 if !defined $path || $path eq '';
+    my $root = _backup_dir();
+    return 0 if $root eq '';
+    my $base = basename($path);
+    return 0 if $base eq '' || $base =~ /^\./;
+    return 0 if index($path, "$root/") != 0;
+    return 0 if -l $path || !-f $path;
+    return unlink($path) ? 1 : 0;
+}
+
+sub _backup_expire {
+    my ($now) = @_;
+    for my $id (keys %backup_gone) {
+        my $since = $backup_gone{$id}{since} // 0;
+        next if $now < $since + $BACKUP_GONE;
+        my $path = $backup_gone{$id}{archive} // '';
+        my ($ch, $box) = split /\0/, $id, 2;
+        if (_backup_unlink_finished($path)) {
+            log_info("$ch: $box backup removed");
+        }
+        delete $backup_gone{$id};
+        delete $backup_seen{$id};
+        delete $backup_flag{$id};
+        _backup_drop_queue($id);
+        $backup_state_dirty = 1;
+    }
+}
+
+sub _finish_backup {
+    my ($pid, $rec, $status) = @_;
+    return unless ref $rec eq 'HASH';
+    my $id = $rec->{id};
+    undef $backup_running_id if defined $id && ($backup_running_id // '') eq $id;
+    my $ok = defined $status && $status == 0
+        && defined $rec->{tmp} && $rec->{tmp} ne '' && -e $rec->{tmp}
+        && defined $rec->{out} && $rec->{out} ne ''
+        && rename($rec->{tmp}, $rec->{out});
+    if ($ok) {
+        delete $backup_flag{$id} if defined $id;
+        delete $backup_failed_wake{$id} if defined $id;
+        log_info("$rec->{channel}: $rec->{folder} backup done");
+    } else {
+        unlink $rec->{tmp} if defined $rec->{tmp} && $rec->{tmp} ne '';
+        log_warn("$rec->{channel}: $rec->{folder} backup failed");
+        if (defined $id && defined $backup_flag{$id}) {
+            _backup_enqueue_tail($id);
+            $backup_failed_wake{$id} = $backup_wake;
+        }
+    }
+    $backup_state_dirty = 1;
+    _backup_save();
+}
+
+sub _backup_reaped {
+    my ($pid, $status) = @_;
+    my $rec = delete $backup_children{$pid};
+    return 0 unless $rec;
+    _finish_backup($pid, $rec, $status);
+    return 1;
+}
+
+sub _backup_drop_orphans {
+    for my $pid (sort { $a <=> $b } keys %backup_children) {
+        my $rec = delete $backup_children{$pid};
+        _finish_backup($pid, $rec, 1);
+    }
+}
+
+sub _backup_spawn {
+    my ($channel, $folder, $id, $dir, $out) = @_;
+    my $root = _backup_dir();
+    my $base = basename($out);
+    return 0 if $root eq '' || $base eq '' || $base =~ /^\./;
+    my ($cwd, $cmd) = _backup_pipeline($dir);
+    return 0 if $cmd eq '';
+    my $tmp = "$root/.$base";
+    my $made = eval { make_path($root, { mode => 0700 }); 1 };
+    if (!$made) {
+        log_error("$channel: $folder backup fork failed: $!");
+        _backup_enqueue_tail($id);
+        $backup_failed_wake{$id} = $backup_wake;
+        return 0;
+    }
+    my $old = umask 077;
+    my $opened = open my $fh, '>', $tmp;
+    if (!$opened) {
+        umask $old;
+        log_error("$channel: $folder backup fork failed: $!");
+        _backup_enqueue_tail($id);
+        $backup_failed_wake{$id} = $backup_wake;
+        return 0;
+    }
+    close $fh;
+    umask $old;
+    if (-x '/usr/bin/chflags') {
+        system '/usr/bin/chflags', 'nodump', $tmp;
+    }
+    $backup_last_cmd = $cmd;
+    my $rec = {
+        id      => $id,
+        channel => $channel,
+        folder  => $folder,
+        dir     => $dir,
+        tmp     => $tmp,
+        out     => $out,
+        cmd     => $cmd,
+        cwd     => $cwd,
+    };
+    if (ref $BACKUP_HOOK eq 'CODE') {
+        my $pid = $BACKUP_HOOK->({ %$rec });
+        if (!$pid) {
+            unlink $tmp;
+            _backup_enqueue_tail($id);
+            $backup_failed_wake{$id} = $backup_wake;
+            $backup_state_dirty = 1;
+            _backup_save();
+            return 0;
+        }
+        $backup_children{$pid} = $rec;
+        $backup_running_id = $id;
+        log_info("$channel: $folder backup");
+        return $pid;
+    }
+    my $pid = fork();
+    if (!defined $pid) {
+        unlink $tmp;
+        log_error("$channel: $folder backup fork failed: $!");
+        _backup_enqueue_tail($id);
+        $backup_failed_wake{$id} = $backup_wake;
+        return 0;
+    }
+    if ($pid == 0) {
+        $SIG{PIPE} = 'IGNORE';
+        $SIG{HUP}  = 'DEFAULT';
+        $SIG{INFO} = 'DEFAULT';
+        $SIG{CHLD} = 'DEFAULT';
+        $SIG{TERM} = 'DEFAULT';
+        $SIG{INT}  = 'DEFAULT';
+        _restore_wake_mask();
+        close_extra_fds();
+        chdir $cwd or _exit(127);
+        open STDIN,  '<', '/dev/null' or _exit(127);
+        open STDOUT, '>', $tmp       or _exit(127);
+        open STDERR, '>', '/dev/null' or _exit(127);
+        exec '/bin/sh', '-c', $cmd or _exit(1);
+    }
+    $backup_children{$pid} = $rec;
+    $backup_running_id = $id;
+    log_info("$channel: $folder backup");
+    return $pid;
+}
+
+sub _backup_start {
+    my ($now) = @_;
+    return 0 if defined $backup_running_id;
+    return 0 if operations_paused();
+    while (@backup_queue) {
+        my $id = $backup_queue[0];
+        return 0 if _backup_skipped($id);
+        my ($ch, $box) = split /\0/, $id, 2;
+        return 0 if _box_in_mbsync($ch, $box);
+        my $dir = $backup_seen{$id} // '';
+        my $out = $dir ne '' ? _backup_finished_path($dir) : '';
+        my ($nonempty, $dirty) = (0, 0);
+        if ($dir ne '') {
+            ($nonempty, $dirty) = _backup_mail_state($dir, _backup_archive_mtime($out));
+        }
+        if ($dir eq '' || $out eq '' || !$nonempty || !$dirty) {
+            shift @backup_queue;
+            delete $backup_queued{$id};
+            delete $backup_flag{$id};
+            $backup_state_dirty = 1;
+            next;
+        }
+        shift @backup_queue;
+        delete $backup_queued{$id};
+        return _backup_spawn($ch, $box, $id, $dir, $out);
+    }
+    return 0;
+}
+
+sub pump_backup {
+    my ($now) = @_;
+    $now //= time();
+    return unless _backup_on();
+    return if $DRY_RUN;
+    my $due = !$backup_look_at
+        || $BACKUP_LOOK_EVERY <= 0
+        || $now >= $backup_look_at + $BACKUP_LOOK_EVERY;
+    _backup_scan($now) if $due;
+    _backup_enqueue_due($now);
+    _backup_expire($now);
+    _backup_save() if $backup_state_dirty;
+    return if operations_paused();
+    _backup_start($now);
+}
+
+sub next_backup_delay {
+    my ($now) = @_;
+    $now //= time();
+    return unless _backup_on();
+    return if $DRY_RUN;
+    my $wait;
+    if ($BACKUP_LOOK_EVERY > 0 && $backup_look_at) {
+        my $d = $backup_look_at + $BACKUP_LOOK_EVERY - $now;
+        $d = 0 if $d < 0;
+        $wait = $d;
+    }
+    for my $id (keys %backup_flag) {
+        next if defined $backup_running_id && $id eq $backup_running_id;
+        my $d = ($backup_flag{$id} // 0) + $BACKUP_WAIT - $now;
+        if ($d <= 0) {
+            $wait = 0 if !defined $wait || $wait > 0;
+            next;
+        }
+        $wait = $d if !defined $wait || $d < $wait;
+    }
+    for my $id (keys %backup_gone) {
+        my $d = ($backup_gone{$id}{since} // 0) + $BACKUP_GONE - $now;
+        $d = 0 if $d < 0;
+        $wait = $d if !defined $wait || $d < $wait;
+    }
+    if (defined $backup_running_id) {
+        $wait = 1 if defined $wait && $wait < 1;
+        return $wait;
+    }
+    if (@backup_queue) {
+        my $id = $backup_queue[0];
+        my ($ch, $box) = split /\0/, $id, 2;
+        my $blocked = _backup_skipped($id)
+            || operations_paused()
+            || _box_in_mbsync($ch // '', $box // '');
+        if ($blocked) {
+            $wait = 1 if !defined $wait || $wait < 1;
+        } else {
+            $wait = 0;
+        }
+    }
+    return $wait;
 }
 
 sub due_mbsync_jobs {
@@ -6599,6 +7271,9 @@ sub next_schedule_delay {
     }
     for my $channel (keys %batch) {
         next if channel_busy($channel);
+        # Only the archived mailbox is left. Its mbsync waits for the
+        # archive child, which wakes this loop when it exits.
+        next if _backup_batch_blocked($channel);
         my $deadline = $batch{$channel}{deadline};
         next unless defined $deadline;
         my $d = $deadline - $now;
@@ -8112,6 +8787,7 @@ sub pump_tracked {
     for my $job (due_tracked($now)) {
         last if slots_for_cold($now) <= 0;
         next if _needs_probe($job->{id}, $now);
+        next if _backup_holds($job->{channel}, $job->{box});
         next if $started{ $job->{channel} } || channel_busy($job->{channel});
         my $row = $track{ $job->{id} };
         my $hold = _pass_cmd_blocks($job->{channel}, $now);
@@ -8286,6 +8962,7 @@ sub pump_schedule {
             }
             pump_tracked($now);
         }
+        pump_backup($now) unless $phase;
         1;
     } or $err = $@ || 'pump failed';
     $PUMP_DEPTH--;
@@ -8814,6 +9491,8 @@ sub loop_timeout {
     $wait = $track_wait if defined $track_wait && $track_wait < $wait;
     my $poll_wait = next_poll_delay($now);
     $wait = $poll_wait if defined $poll_wait && $poll_wait < $wait;
+    my $backup_wait = next_backup_delay($now);
+    $wait = $backup_wait if defined $backup_wait && $backup_wait < $wait;
     # Pause holds the pumps that would clear a due folder. A 0 here
     # busy-polls until that file is removed.
     $wait = 1 if operations_paused() && $wait < 1;
@@ -8844,6 +9523,7 @@ sub next_track_delay {
             if ($d <= 0) {
                 my ($ch, $box) = split /\0/, $id, 2;
                 next if !defined $ch || !defined $box || $box eq '';
+                next if _backup_holds($ch, $box);
                 if ($status_only) {
                     # No primary yet: wait for the connect, do not spin.
                     my $primary = _primary_for_channel($ch);
@@ -9443,6 +10123,7 @@ sub refresh_local_state {
 }
 
 sub one_iteration {
+    _backup_wake();
     refresh_local_state();
     _drain_fd($CHLD_R);
     reap_children();
@@ -10255,6 +10936,8 @@ sub open_state_dir {
         if !defined $PULSE_LAST_FILE || $PULSE_LAST_FILE eq '';
     $NAMED_LAST_FILE = "$STATE_DIR/named-last"
         if !defined $NAMED_LAST_FILE || $NAMED_LAST_FILE eq '';
+    $BACKUP_STATE_FILE = "$STATE_DIR/backup-state"
+        if !defined $BACKUP_STATE_FILE || $BACKUP_STATE_FILE eq '';
     $TRACK_FILE = "$STATE_DIR/track"
         if !defined $TRACK_FILE || $TRACK_FILE eq '';
     $CONN_LIMIT_FILE = "$STATE_DIR/conn-limit"
@@ -10278,6 +10961,7 @@ sub open_state_dir {
     _apply_pulse_last();
     _named_last_load();
     _conn_limit_load();
+    _backup_load();
 }
 
 sub startup_fail {
@@ -10756,16 +11440,18 @@ sub set_state_dir_for_test {
     $MBSYNC_REAL_FILE = "$dir/mbsync-real";
     $CONN_TIME_FILE   = "$dir/conn-time";
     $PULSE_LAST_FILE  = "$dir/pulse-last";
-    $NAMED_LAST_FILE  = "$dir/named-last";
-    $TRACK_FILE       = "$dir/track";
-    $KNOWN_HOSTS      = "$dir/known_hosts";
-    $LEARNED          = "$dir/learned";
-    $CONN_LIMIT_FILE  = "$dir/conn-limit";
+    $NAMED_LAST_FILE   = "$dir/named-last";
+    $BACKUP_STATE_FILE = "$dir/backup-state";
+    $TRACK_FILE        = "$dir/track";
+    $KNOWN_HOSTS       = "$dir/known_hosts";
+    $LEARNED           = "$dir/learned";
+    $CONN_LIMIT_FILE   = "$dir/conn-limit";
     load_track_file();
     _pulse_last_load();
     _apply_pulse_last();
     _named_last_load();
     _conn_limit_load();
+    _backup_load();
 }
 
 sub set_runtime_dir_for_test { $RUNTIME_DIR = $_[0]; }
@@ -10806,6 +11492,7 @@ sub reset_track_for_test {
     $LOCAL_LIST       = 0;
     undef $LIST_RC;
     $track_cfg        = _blank_track();
+    _backup_reset();
     $pause_announced  = 0;
     undef $pause_since;
     $shutdown_reason  = '';
@@ -10907,6 +11594,68 @@ sub set_io_timeout_for_test { $IO_MAX = $_[0]; }
 sub set_connections_for_test { $track_cfg->{connections} = $_[0]; }
 
 sub set_trigger_hook_for_test { $TRIGGER_HOOK = $_[0]; }
+
+sub backup_dir_for_test { return _backup_dir(); }
+
+sub backup_flag_for_test {
+    my ($channel, $folder) = @_;
+    return $backup_flag{_box_id($channel, $folder)};
+}
+
+sub backup_queue_for_test {
+    my @out;
+    for my $id (@backup_queue) {
+        my ($ch, $box) = split /\0/, $id, 2;
+        push @out, "$ch:$box";
+    }
+    return @out;
+}
+
+sub backup_running_for_test {
+    return 0 if !defined $backup_running_id;
+    my ($ch, $box) = split /\0/, $backup_running_id, 2;
+    return "$ch:$box";
+}
+
+sub backup_cmd_for_test { return $backup_last_cmd; }
+
+sub backup_gone_for_test {
+    my ($channel, $folder) = @_;
+    my $row = $backup_gone{_box_id($channel, $folder)} or return;
+    return $row->{since};
+}
+
+sub backup_paths_for_test {
+    my ($pid) = @_;
+    my $rec = $backup_children{$pid} or return;
+    return ($rec->{tmp}, $rec->{out});
+}
+
+sub set_backup_hook_for_test { $BACKUP_HOOK = $_[0]; }
+
+sub set_backup_look_every_for_test { $BACKUP_LOOK_EVERY = $_[0]; }
+
+sub finish_backup_for_test {
+    my ($pid, $status) = @_;
+    my $rec = delete $backup_children{$pid} or return 0;
+    _finish_backup($pid, $rec, $status);
+    return 1;
+}
+
+sub backup_wake_for_test { _backup_wake(); }
+
+sub backup_reread_for_test {
+    @backup_queue       = ();
+    %backup_queued      = ();
+    %backup_children    = ();
+    undef $backup_running_id;
+    %backup_failed_wake = ();
+    _backup_load();
+}
+
+sub backup_wait_for_test { return $BACKUP_WAIT; }
+
+sub backup_gone_wait_for_test { return $BACKUP_GONE; }
 sub set_read_deadline_for_test { $READ_DEADLINE = $_[0]; }
 sub clear_read_deadline_for_test { undef $READ_DEADLINE; }
 
