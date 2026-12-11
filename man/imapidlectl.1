@@ -13,7 +13,7 @@
 .\" WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 .\" ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 .\" OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-.Dd $Mdocdate: November 18 2026 $
+.Dd $Mdocdate: December 11 2026 $
 .Dt IMAPIDLECTL 1
 .Os
 .Sh NAME
@@ -61,6 +61,40 @@ the way a pause file does.
 .Ar pause=0
 clears a pause that was set this way.
 A pause file is left in place and still pauses.
+.Ar backup=0
+and
+.Ar backup=1
+turn the archive strategy off or on in this process.
+The configuration file is not rewritten.
+A start or a reload reads the file again.
+.Ar backup.dir
+is the archive directory.
+.Ar backup.running
+is
+.Ql channel:folder
+while that archive runs, and empty when none does.
+.Ar backup.queue.channel.folder
+is 1 while that mailbox is waiting.
+A dot in the channel or the folder is doubled.
+A write of those three is refused.
+.Ar backups.onetime=channel:folder
+archives that one mailbox now.
+The value is the
+.Sy mbsync
+form, and a dot in the folder is written once, so
+.Ql INBOX.2026-11
+stays
+.Ql INBOX.2026-11 .
+The request does not turn
+.Ar backup
+on, does not wait 24 hours, and does not rewrite the
+configuration.
+The mailbox joins the one-at-a-time queue.
+A pause holds the start until the pause clears.
+A channel or folder this process cannot find is rejected.
+A read of
+.Ar backups.onetime
+shows the last mailbox accepted.
 .Ar account.name.folder.box.resync
 sets how long that watched folder may go since its last sync.
 The value is whole seconds, at least 60.

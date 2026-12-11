@@ -320,4 +320,101 @@ pump_backup($away_at + 1 + $week);
 ok(-f $kout, 'a mailbox that still has mail keeps its archive');
 is(slurp($kout), "KEEP\n", 'that archive is not rewritten by the removal');
 
+my $off = write_conf("backup = 0\nbackup_dir = $bdir\n");
+is(load_config($off), '', 'backup off loads again');
+my $file_before = slurp($off);
+my $dotbox = maildir('INBOX.2026-11');
+my $now = time();
+add_msg($dotbox, 'cur', 'm', $now);
+my $dot_out = "$bdir/Mail.INBOX.2026-11.tar.xz.gpg";
+
+is(ctl_reply('backups.onetime=nope:INBOX'), "error bad value\n",
+    'an unknown channel is rejected');
+is(ctl_reply('backups.onetime=demo:Missing'), "error bad value\n",
+    'an unknown folder is rejected');
+is(ctl_reply('backups.onetime=demo'), "error bad value\n",
+    'a one-shot needs channel:folder');
+is(ctl_reply('backups.onetime'), "backups.onetime=\n",
+    'a rejected one-shot is not remembered');
+
+my $hooks = @hook_pids;
+is(ctl_reply('backups.onetime=demo:INBOX.2026-11'),
+    "backups.onetime=demo:INBOX.2026-11\n",
+    'one mailbox can be archived while backup is off');
+is(@hook_pids, $hooks + 1, 'the one-shot started an archive');
+is(backup_running_for_test(), 'demo:INBOX.2026-11',
+    'the one-shot does not wait 24 hours');
+ok(!defined backup_flag_for_test('demo', 'INBOX.2026-11'),
+    'a one-shot does not start the 24h flag');
+like(ctl_reply('backup'), qr/^backup=0$/m, 'the one-shot leaves backup off');
+is(slurp($off), $file_before, 'the one-shot does not rewrite the file');
+my $dotcmd = backup_cmd_for_test();
+like($dotcmd, qr/tar cXf - 'Mail\/INBOX\.2026-11'/,
+    'the dotted folder is archived under its path');
+my $dotpid = $hook_pids[-1];
+ok(finish_backup_for_test($dotpid, 1), 'a failed one-shot is reaped');
+is_deeply([backup_queue_for_test()], ['demo:INBOX.2026-11'],
+    'a failed one-shot stays queued');
+pump_backup($now);
+is(backup_running_for_test(), 0, 'a failed one-shot waits for the next wake');
+backup_wake_for_test();
+pump_backup($now);
+is(backup_running_for_test(), 'demo:INBOX.2026-11',
+    'the next wake retries the one-shot');
+$dotpid = $hook_pids[-1];
+ok(finish_backup_for_test($dotpid, 0), 'the retried one-shot finishes');
+ok(-f $dot_out, 'the one-shot wrote the archive');
+ok(!defined backup_flag_for_test('demo', 'INBOX.2026-11'),
+    'a finished one-shot leaves no flag');
+utime($now + 50, $now + 50, $dot_out);
+
+$hooks = @hook_pids;
+is(ctl_reply('backups.onetime=demo:INBOX.2026-11'),
+    "backups.onetime=demo:INBOX.2026-11\n",
+    'a one-shot archives a mailbox that is already current');
+is(@hook_pids, $hooks + 1, 'a current mailbox still starts');
+$dotpid = $hook_pids[-1];
+ok(finish_backup_for_test($dotpid, 0), 'the current mailbox finishes');
+utime($now + 60, $now + 60, $dot_out);
+
+is(ctl_reply('pause=1'), "pause=1\n", 'pause can be set');
+is(ctl_reply('backups.onetime=demo:INBOX.2026-11'),
+    "backups.onetime=demo:INBOX.2026-11\n",
+    'a paused one-shot is accepted');
+is(backup_running_for_test(), 0, 'a pause holds the one-shot');
+is(ctl_reply('backup.queue.demo.INBOX..2026-11'),
+    "backup.queue.demo.INBOX..2026-11=1\n",
+    'the waiting mailbox doubles the dot');
+is(ctl_reply('pause=0'), "pause=0\n", 'pause can be cleared');
+pump_backup($now);
+is(backup_running_for_test(), 'demo:INBOX.2026-11',
+    'the one-shot starts when the pause clears');
+$dotpid = $hook_pids[-1];
+ok(finish_backup_for_test($dotpid, 0), 'the paused one-shot finishes');
+utime($now + 70, $now + 70, $dot_out);
+
+my $side = maildir('Side');
+add_msg($side, 'cur', 's', $now);
+pump_backup($now);
+ok(!defined backup_flag_for_test('demo', 'Side'),
+    'backup off does not flag another mailbox');
+is(ctl_reply('backup=2'), "error bad value\n",
+    'backup rejects a value other than 0 or 1');
+is(ctl_reply('backup=1'), "backup=1\n", 'backup can be turned on');
+is(slurp($off), $file_before, 'backup=1 does not rewrite the file');
+pump_backup($now);
+is(backup_flag_for_test('demo', 'Side'), $now,
+    'backup on flags a changed mailbox');
+is(backup_running_for_test(), 0,
+    'turning backup on does not archive before 24h');
+is(ctl_reply('backup.dir=/tmp/nope'), "error read-only\n",
+    'the archive directory cannot be written');
+is(reload_config_now($off), '', 'a reload reads the file');
+like(ctl_reply('backup'), qr/^backup=0$/m, 'a reload puts the file value back');
+my $side2 = maildir('SideTwo');
+add_msg($side2, 'cur', 's', $now);
+pump_backup($now + 1);
+ok(!defined backup_flag_for_test('demo', 'SideTwo'),
+    'backup off again does not flag');
+
 done_testing;

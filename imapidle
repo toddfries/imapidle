@@ -6575,6 +6575,8 @@ my %backup_children;
 my $backup_running_id;
 my $backup_wake = 0;
 my %backup_failed_wake;
+my %backup_once;
+my $backup_onetime     = '';
 my $backup_last_cmd    = '';
 my $backup_state_dirty = 0;
 
@@ -6603,6 +6605,8 @@ sub _backup_reset {
     %backup_children    = ();
     undef $backup_running_id;
     %backup_failed_wake = ();
+    %backup_once        = ();
+    $backup_onetime     = '';
     $backup_look_at     = 0;
     $backup_last_cmd    = '';
     $backup_wake        = 0;
@@ -6875,6 +6879,7 @@ sub _backup_mark_gone {
         delete $backup_flag{$id};
         $backup_state_dirty = 1;
     }
+    return if $backup_once{$id};
     _backup_drop_queue($id);
     return if $backup_gone{$id};
     $backup_gone{$id} = {
@@ -6912,7 +6917,7 @@ sub _backup_consider {
         delete $backup_flag{$id};
         $backup_state_dirty = 1;
     }
-    _backup_drop_queue($id);
+    _backup_drop_queue($id) unless $backup_once{$id};
 }
 
 sub _backup_scan {
@@ -6985,12 +6990,13 @@ sub _finish_backup {
         && rename($rec->{tmp}, $rec->{out});
     if ($ok) {
         delete $backup_flag{$id} if defined $id;
+        delete $backup_once{$id} if defined $id;
         delete $backup_failed_wake{$id} if defined $id;
         log_info("$rec->{channel}: $rec->{folder} backup done");
     } else {
         unlink $rec->{tmp} if defined $rec->{tmp} && $rec->{tmp} ne '';
         log_warn("$rec->{channel}: $rec->{folder} backup failed");
-        if (defined $id && defined $backup_flag{$id}) {
+        if (defined $id && ($backup_once{$id} || defined $backup_flag{$id})) {
             _backup_enqueue_tail($id);
             $backup_failed_wake{$id} = $backup_wake;
         }
@@ -7107,16 +7113,20 @@ sub _backup_start {
         return 0 if _backup_skipped($id);
         my ($ch, $box) = split /\0/, $id, 2;
         return 0 if _box_in_mbsync($ch, $box);
+        my $once = $backup_once{$id};
         my $dir = $backup_seen{$id} // '';
         my $out = $dir ne '' ? _backup_finished_path($dir) : '';
         my ($nonempty, $dirty) = (0, 0);
         if ($dir ne '') {
             ($nonempty, $dirty) = _backup_mail_state($dir, _backup_archive_mtime($out));
         }
-        if ($dir eq '' || $out eq '' || !$nonempty || !$dirty) {
+        my $ready = $dir ne '' && $out ne '' && _is_maildir($dir)
+            && ($once || ($nonempty && $dirty));
+        if (!$ready) {
             shift @backup_queue;
             delete $backup_queued{$id};
             delete $backup_flag{$id};
+            delete $backup_once{$id};
             $backup_state_dirty = 1;
             next;
         }
@@ -7130,43 +7140,95 @@ sub _backup_start {
 sub pump_backup {
     my ($now) = @_;
     $now //= time();
-    return unless _backup_on();
     return if $DRY_RUN;
-    my $due = !$backup_look_at
-        || $BACKUP_LOOK_EVERY <= 0
-        || $now >= $backup_look_at + $BACKUP_LOOK_EVERY;
-    _backup_scan($now) if $due;
-    _backup_enqueue_due($now);
-    _backup_expire($now);
+    if (_backup_on()) {
+        my $due = !$backup_look_at
+            || $BACKUP_LOOK_EVERY <= 0
+            || $now >= $backup_look_at + $BACKUP_LOOK_EVERY;
+        _backup_scan($now) if $due;
+        _backup_enqueue_due($now);
+        _backup_expire($now);
+    }
+    if (!operations_paused() && (_backup_on() || @backup_queue)) {
+        _backup_start($now);
+    }
     _backup_save() if $backup_state_dirty;
-    return if operations_paused();
-    _backup_start($now);
+}
+
+# A local maildir on a configured channel. The folder does not have
+# to be watched. A path that is not that mailbox is refused.
+sub _backup_local_dir {
+    my ($ch, $box) = @_;
+    return '' if !defined $ch || $ch eq '' || $ch =~ /[\s:]/;
+    return '' if !defined $box || $box eq '' || $box =~ m{(^|/)\.\.(/|$)};
+    my $known = 0;
+    for my $name (keys %accounts) {
+        my $acc = $accounts{$name} or next;
+        $known = 1 if ($acc->{mbsync_channel} // '') eq $ch;
+    }
+    return '' unless $known;
+    my $rc = _read_mbsyncrc_text();
+    return '' if $rc eq '';
+    my $store = _near_maildir($rc, $ch) or return '';
+    my $dir = _box_dir($store, $box);
+    return '' if $dir eq '' || !_is_maildir($dir);
+    my $got = _box_under_store($dir, $store);
+    return '' if !defined $got || $got ne $box;
+    return $dir;
+}
+
+# Archive one mailbox now. The strategy switch is left as it is, and
+# the 24h flag is not started. A pause queues the mailbox and does
+# not start it. -n does not apply the request.
+sub _backup_request {
+    my ($value) = @_;
+    return 'read-only' if $DRY_RUN;
+    return 'bad value' if !defined $value || $value =~ /[\0\r\n]/;
+    $value =~ s/^\s+|\s+\z//g;
+    return 'bad value' unless $value =~ /^([^:]+):(.+)$/;
+    my ($ch, $box) = ($1, $2);
+    my $dir = _backup_local_dir($ch, $box);
+    return 'bad value' if $dir eq '';
+    my $id = _box_id($ch, $box);
+    if (($backup_seen{$id} // '') ne $dir) {
+        $backup_seen{$id} = $dir;
+        $backup_state_dirty = 1;
+    }
+    $backup_once{$id} = 1;
+    $backup_onetime = "$ch:$box";
+    _backup_enqueue_id($id);
+    _backup_save() if $backup_state_dirty;
+    _backup_start(time()) unless operations_paused();
+    return;
 }
 
 sub next_backup_delay {
     my ($now) = @_;
     $now //= time();
-    return unless _backup_on();
     return if $DRY_RUN;
+    my $on = _backup_on();
+    return unless $on || @backup_queue || defined $backup_running_id;
     my $wait;
-    if ($BACKUP_LOOK_EVERY > 0 && $backup_look_at) {
+    if ($on && $BACKUP_LOOK_EVERY > 0 && $backup_look_at) {
         my $d = $backup_look_at + $BACKUP_LOOK_EVERY - $now;
         $d = 0 if $d < 0;
         $wait = $d;
     }
-    for my $id (keys %backup_flag) {
-        next if defined $backup_running_id && $id eq $backup_running_id;
-        my $d = ($backup_flag{$id} // 0) + $BACKUP_WAIT - $now;
-        if ($d <= 0) {
-            $wait = 0 if !defined $wait || $wait > 0;
-            next;
+    if ($on) {
+        for my $id (keys %backup_flag) {
+            next if defined $backup_running_id && $id eq $backup_running_id;
+            my $d = ($backup_flag{$id} // 0) + $BACKUP_WAIT - $now;
+            if ($d <= 0) {
+                $wait = 0 if !defined $wait || $wait > 0;
+                next;
+            }
+            $wait = $d if !defined $wait || $d < $wait;
         }
-        $wait = $d if !defined $wait || $d < $wait;
-    }
-    for my $id (keys %backup_gone) {
-        my $d = ($backup_gone{$id}{since} // 0) + $BACKUP_GONE - $now;
-        $d = 0 if $d < 0;
-        $wait = $d if !defined $wait || $d < $wait;
+        for my $id (keys %backup_gone) {
+            my $d = ($backup_gone{$id}{since} // 0) + $BACKUP_GONE - $now;
+            $d = 0 if $d < 0;
+            $wait = $d if !defined $wait || $d < $wait;
+        }
     }
     if (defined $backup_running_id) {
         $wait = 1 if defined $wait && $wait < 1;
@@ -10299,6 +10361,20 @@ sub ctl_nodes {
     _ctl_put(\%n, 'foreground', $FOREGROUND ? 1 : 0);
     _ctl_put(\%n, 'shutdown', _shutdown_wanted() ? 1 : 0);
     _ctl_put(\%n, 'pause', operations_paused() ? 1 : 0);
+    _ctl_put(\%n, 'backup', _backup_on() ? 1 : 0);
+    _ctl_put(\%n, 'backup.dir', $track_cfg ? _backup_dir() : '');
+    my $backup_run = '';
+    if (defined $backup_running_id) {
+        my ($bch, $bbox) = split /\0/, $backup_running_id, 2;
+        $backup_run = "$bch:$bbox" if defined $bbox && $bbox ne '';
+    }
+    _ctl_put(\%n, 'backup.running', $backup_run);
+    for my $bid (@backup_queue) {
+        my ($qch, $qbox) = split /\0/, $bid, 2;
+        next unless defined $qbox && $qbox ne '';
+        _ctl_put(\%n, 'backup.queue.' . ctl_enc($qch) . '.' . ctl_enc($qbox), 1);
+    }
+    _ctl_put(\%n, 'backups.onetime', $backup_onetime);
     _ctl_put(\%n, 'accounts', scalar keys %accounts);
     _ctl_put(\%n, 'connections', (scalar keys %conns) + $IMSG_CONNS);
     _ctl_put(\%n, 'mbsync', scalar keys %children);
@@ -10492,8 +10568,10 @@ sub ctl_nodes {
 # and user. next_try is when that account logs in again. Zero tries
 # on the next loop and clears an authentication hold, including one
 # the file asked for; a reload puts that hold back. disabled is the
-# same pause, in memory only. The file is not rewritten. A write that
-# is not applied here is refused.
+# same pause, in memory only. The file is not rewritten. backup is
+# that same kind of switch for the archive strategy. backups.onetime
+# archives one channel:folder now and does not flip the switch. A
+# write that is not applied here is refused.
 sub ctl_parts {
     my ($s) = @_;
     my @parts;
@@ -10528,6 +10606,19 @@ sub ctl_set {
         return 'bad value' unless defined $value && ($value eq '0' || $value eq '1');
         $CTL_PAUSE = $value eq '1' ? 1 : 0;
         return;
+    }
+    if ($name eq 'backup') {
+        return 'bad value' unless defined $value && ($value eq '0' || $value eq '1');
+        $track_cfg //= _blank_track();
+        my $was = $track_cfg->{backup} ? 1 : 0;
+        my $on  = $value eq '1' ? 1 : 0;
+        $track_cfg->{backup} = $on;
+        log_info('backup: on')  if $on && !$was;
+        log_info('backup: off') if $was && !$on;
+        return;
+    }
+    if ($name eq 'backups.onetime') {
+        return _backup_request($value);
     }
     my @part = ctl_parts($name);
     if (@part == 5 && $part[0] eq 'account' && $part[2] eq 'folder' && $part[4] eq 'resync') {
@@ -11650,6 +11741,8 @@ sub backup_reread_for_test {
     %backup_children    = ();
     undef $backup_running_id;
     %backup_failed_wake = ();
+    %backup_once        = ();
+    $backup_onetime     = '';
     _backup_load();
 }
 

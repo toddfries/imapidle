@@ -579,6 +579,15 @@ its finished archive for seven days.
 That file is then removed.
 See
 .Sy imapidle.conf(5) .
+.Sy imapidlectl(1)
+can set
+.Va backup
+until the next start or reload.
+The file is not rewritten.
+.Cm backups.onetime=channel:folder
+archives that mailbox now, while
+.Va backup
+stays off, and does not wait 24 hours.
 .Pp
 .Va connections
 in

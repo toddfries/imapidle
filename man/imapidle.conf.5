@@ -938,6 +938,12 @@ A leading-dot file is left in place.
 A mailbox that still has mail is kept, including one that
 is no longer watched.
 The offsite copy is not deleted.
+.Sy imapidlectl(1)
+can set this to 0 or 1 until the next start or reload.
+That write does not change this file.
+.Cm backups.onetime=channel:folder
+archives that one mailbox without waiting 24 hours,
+and without turning this on.
 Any value other than
 .Cm 0
 or

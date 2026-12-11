@@ -125,6 +125,22 @@ is(ctl_reply('pause=0'), "pause=1\n", 'clearing the latch leaves the file');
 unlink "$dir/pause.imapidle";
 is(ctl_reply('pause'), "pause=0\n", 'removing the file clears the pause');
 
+like(ctl_reply('backup'), qr/^backup=0$/m, 'backup starts off');
+is(ctl_reply('backup=yes'), "error bad value\n", 'backup is 0 or 1');
+my $conf_before = do { open my $cin, '<', $conf or die $!; local $/; <$cin> };
+is(ctl_reply('backup=1'), "backup=1\n", 'backup can be turned on in memory');
+like(ctl_reply('backup'), qr/^backup=1$/m, 'the running switch is on');
+my $conf_after = do { open my $cin2, '<', $conf or die $!; local $/; <$cin2> };
+is($conf_after, $conf_before, 'backup=1 does not rewrite the config');
+is(ctl_reply('backup=0'), "backup=0\n", 'backup can be turned off');
+is(ctl_reply('backup.dir=/tmp/nope'), "error read-only\n",
+    'the archive directory cannot be written');
+is(ctl_reply('backups.onetime'), "backups.onetime=\n", 'a one-shot is a node');
+is(ctl_reply('backups.onetime=ch:INBOX'), "error bad value\n",
+    'a one-shot names a local mailbox');
+is(ctl_reply('backups.onetime'), "backups.onetime=\n",
+    'a rejected one-shot is not remembered');
+
 plant_idle_for_test('acct', 'INBOX.Sent', 420, 'ch');
 like(ctl_reply('conn.acct'), qr/^conn\.acct\.INBOX\.\.Sent\.mode=IDLE$/m,
     'a connection is a node');
